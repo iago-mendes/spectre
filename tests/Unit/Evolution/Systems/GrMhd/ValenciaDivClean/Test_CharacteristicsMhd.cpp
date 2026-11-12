@@ -3690,6 +3690,178 @@ void diagnose_hllem_eigensystem() {
   }
 }
 
+// Face states from runs (analysis/extract_face_states.py in the research repo):
+// no-op unless SPECTRE_HLLEM_EIG_STATES names such a file. For every face it
+// computes HLLEM's eigensystem at the averaged state (eps from the EoS at the
+// mean rho and p), analytic and numeric, and counts per fluid wave
+// (k = 2..6): which drop rules fire (gap < 1e-4, |l.r| < 1e-12, condition
+// number > 1e3), whether the analytic eigenvectors are accurate (residual
+// <= 1e-6 relative to |A|_F), and whether find_real_eigensystem throws.
+// Writes hllem_face_diagnostic_<label>.tsv (counts) and
+// hllem_face_failures_<label>.tsv (the faces where the numeric solver throws).
+void diagnose_hllem_face_states() {
+  const char* const path = std::getenv("SPECTRE_HLLEM_EIG_STATES");
+  if (path == nullptr) {
+    return;
+  }
+  const ScopedFpeState disable_fpes(false);
+  std::ifstream in(path);
+  std::string hash;
+  std::string gamma_word;
+  std::string label_word;
+  std::string label;
+  double gamma = 0.0;
+  in >> hash >> gamma_word >> gamma >> label_word >> label;
+  const EquationsOfState::IdealFluid<true> eos(gamma, 0.0);
+  constexpr size_t num_points = 1;
+  tnsr::ii<DataVector, 3, Frame::Inertial> metric{num_points, 0.0};
+  tnsr::II<DataVector, 3, Frame::Inertial> inv_metric{num_points, 0.0};
+  for (size_t i = 0; i < 3; ++i) {
+    metric.get(i, i) = 1.0;
+    inv_metric.get(i, i) = 1.0;
+  }
+  const Scalar<DataVector> ye{DataVector(num_points, 0.0)};
+
+  // counters, per fluid wave and in total
+  size_t faces = 0;
+  size_t num_throws = 0;
+  std::array<size_t, 9> gap_fires{};
+  std::array<size_t, 9> d_fires{};
+  std::array<size_t, 9> kappa_fires{};
+  std::array<size_t, 9> analytic_bad{};
+  std::array<size_t, 9> dropped_but_fine{};  // gap or D fires, analytic fine
+  std::array<size_t, 9> numeric_bad{};
+  std::ofstream failures("hllem_face_failures_" + label + ".tsv");
+  failures << std::setprecision(17)
+           << "dir\trho\tp\tvx\tvy\tvz\tbx\tby\tbz\tnum_error\n";
+
+  size_t dir = 0;
+  std::array<double, 8> q{};
+  while (in >> dir >> q[0] >> q[1] >> q[2] >> q[3] >> q[4] >> q[5] >> q[6] >>
+         q[7]) {
+    ++faces;
+    Scalar<DataVector> rho{DataVector(num_points, q[0])};
+    const Scalar<DataVector> p{DataVector(num_points, q[1])};
+    const auto eps =
+        eos.specific_internal_energy_from_density_and_pressure(rho, p);
+    const auto h = hydro::relativistic_specific_enthalpy(rho, eps, p);
+    tnsr::I<DataVector, 3, Frame::Inertial> vel{num_points, 0.0};
+    tnsr::I<DataVector, 3, Frame::Inertial> mag{num_points, 0.0};
+    double v2 = 0.0;
+    for (size_t i = 0; i < 3; ++i) {
+      vel.get(i) = gsl::at(q, 2 + i);
+      mag.get(i) = gsl::at(q, 5 + i);
+      v2 += square(gsl::at(q, 2 + i));
+    }
+    const Scalar<DataVector> lorentz{
+        DataVector(num_points, 1.0 / std::sqrt(1.0 - v2))};
+    tnsr::i<DataVector, 3> normal{num_points, 0.0};
+    normal.get(dir) = 1.0;
+
+    tnsr::i<DataVector, 9> speeds{num_points, 0.0};
+    grmhd::ValenciaDivClean::characteristic_speeds_mhd(
+        make_not_null(&speeds), vel, mag, rho, eps, lorentz, h, metric, normal,
+        eos);
+    tnsr::ij<DataVector, 9> modes{num_points, 0.0};
+    tnsr::IJ<DataVector, 9> projectors{num_points, 0.0};
+    grmhd::ValenciaDivClean::characteristic_eigenvectors_mhd(
+        make_not_null(&modes), make_not_null(&projectors), speeds, vel, mag,
+        rho, eps, lorentz, h, metric, normal, eos);
+    tnsr::iJ<DataVector, 9> jac{num_points, 0.0};
+    grmhd::ValenciaDivClean::flux_jacobian_mhd(make_not_null(&jac), vel, mag,
+                                               rho, eps, ye, lorentz, h, metric,
+                                               inv_metric, normal, eos);
+    double a_norm = 0.0;
+    for (size_t m = 0; m < 9; ++m) {
+      for (size_t n = 0; n < 9; ++n) {
+        a_norm += square(jac.get(m, n)[0]);
+      }
+    }
+    a_norm = std::sqrt(a_norm);
+
+    tnsr::i<DataVector, 9> num_speeds{num_points, 0.0};
+    tnsr::ij<DataVector, 9> num_modes{num_points, 0.0};
+    tnsr::IJ<DataVector, 9> num_projectors{num_points, 0.0};
+    bool num_ok = true;
+    try {
+      grmhd::ValenciaDivClean::numerical_characteristics(
+          make_not_null(&num_speeds), make_not_null(&num_modes),
+          make_not_null(&num_projectors), vel, mag, rho, eps, ye, lorentz, h,
+          metric, inv_metric, normal, eos);
+    } catch (const std::exception& e) {
+      num_ok = false;
+      ++num_throws;
+      const std::string what = e.what();
+      failures << dir;
+      for (const double x : q) {
+        failures << '\t' << x;
+      }
+      failures << '\t'
+               << (what.find("Complex eigenvalue") != std::string::npos
+                       ? "complex_eigenvalue"
+                       : "other")
+               << '\n';
+    }
+
+    // residual (relative to |A|_F |r|) and condition number of wave k
+    const auto stats = [&](const auto& lam, const auto& rv, const auto& lv,
+                           const size_t k) {
+      double d = 0.0;
+      double nl = 0.0;
+      double nr = 0.0;
+      for (size_t n = 0; n < 9; ++n) {
+        d += lv.get(k, n)[0] * rv.get(k, n)[0];
+        nl += square(lv.get(k, n)[0]);
+        nr += square(rv.get(k, n)[0]);
+      }
+      double res = 0.0;
+      for (size_t m = 0; m < 9; ++m) {
+        double ar = 0.0;
+        for (size_t n = 0; n < 9; ++n) {
+          ar += jac.get(m, n)[0] * rv.get(k, n)[0];
+        }
+        res += square(ar - lam.get(k)[0] * rv.get(k, m)[0]);
+      }
+      return std::array<double, 3>{
+          d, std::sqrt(nl * nr) / std::abs(d),
+          std::sqrt(res) / (a_norm * std::max(std::sqrt(nr), 1.0e-300))};
+    };
+    for (size_t k = 2; k <= 6; ++k) {
+      double gap = std::numeric_limits<double>::infinity();
+      for (size_t j = 0; j < 9; ++j) {
+        if (j != k) {
+          gap = std::min(gap, std::abs(speeds.get(k)[0] - speeds.get(j)[0]));
+        }
+      }
+      const auto a = stats(speeds, modes, projectors, k);
+      const bool gap_drop = gap < 1.0e-4;
+      const bool d_drop = not std::isfinite(a[0]) or std::abs(a[0]) < 1.0e-12;
+      const bool bad = not(a[2] <= 1.0e-6);
+      gsl::at(gap_fires, k) += gap_drop ? 1 : 0;
+      gsl::at(d_fires, k) += d_drop ? 1 : 0;
+      gsl::at(kappa_fires, k) += (not(a[1] <= 1.0e3)) ? 1 : 0;
+      gsl::at(analytic_bad, k) += bad ? 1 : 0;
+      gsl::at(dropped_but_fine, k) +=
+          ((gap_drop or d_drop) and not bad and a[1] <= 1.0e3) ? 1 : 0;
+      if (num_ok) {
+        const auto nm = stats(num_speeds, num_modes, num_projectors, k);
+        gsl::at(numeric_bad, k) += (not(nm[2] <= 1.0e-6)) ? 1 : 0;
+      }
+    }
+  }
+
+  std::ofstream out("hllem_face_diagnostic_" + label + ".tsv");
+  out << "label\tfaces\tnum_throws\twave\tgap_fires\td_fires\tkappa_fires\t"
+         "analytic_bad\tdropped_but_fine\tnumeric_bad\n";
+  for (size_t k = 2; k <= 6; ++k) {
+    out << label << '\t' << faces << '\t' << num_throws << '\t' << k << '\t'
+        << gsl::at(gap_fires, k) << '\t' << gsl::at(d_fires, k) << '\t'
+        << gsl::at(kappa_fires, k) << '\t' << gsl::at(analytic_bad, k) << '\t'
+        << gsl::at(dropped_but_fine, k) << '\t' << gsl::at(numeric_bad, k)
+        << '\n';
+  }
+}
+
 SPECTRE_TEST_CASE("Unit.GrMhd.ValenciaDivClean.CharacteristicsMhd",
                   "[Unit][Evolution]") {
   const pypp::SetupLocalPythonEnvironment local_python_env{
@@ -3698,6 +3870,7 @@ SPECTRE_TEST_CASE("Unit.GrMhd.ValenciaDivClean.CharacteristicsMhd",
   dump_wave_structure();         // no-op unless SPECTRE_WAVESTRUCT is set
   bb2_error_sweep();             // no-op unless SPECTRE_BB2_SWEEP is set
   diagnose_hllem_eigensystem();  // no-op unless SPECTRE_HLLEM_EIG_DIAG is set
+  diagnose_hllem_face_states();  // no-op unless SPECTRE_HLLEM_EIG_STATES is set
   const DataVector dv(5);
   test_quartic_rootfinding(dv);
   test_mhd_speeds_interlace();
