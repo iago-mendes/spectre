@@ -261,37 +261,15 @@ TensorType point_of(const TensorType& tensor, const size_t point) {
   return result;
 }
 
-// Euclidean norm of the i-th eigenvector, scaled by its largest entry so that
-// it cannot overflow; 0 if the vector is zero or not finite.
-template <typename TensorType>
-double scaled_norm(const TensorType& vectors, const size_t i,
-                   const size_t point) {
-  double largest = 0.0;
-  for (size_t n = 0; n < 9; ++n) {
-    largest = std::max(largest, std::abs(vectors.get(i, n)[point]));
-  }
-  if (not(largest > 0.0 and std::isfinite(largest))) {
-    return 0.0;
-  }
-  double sum = 0.0;
-  for (size_t n = 0; n < 9; ++n) {
-    sum += square(vectors.get(i, n)[point] / largest);
-  }
-  return largest * std::sqrt(sum);
-}
-
 // NumericEigensystem: replace the analytic eigensystem by the numerical one
 // of the same flux Jacobian at the same averaged state (unit lapse, zero
 // shift), from `numerical_characteristics` (`flux_jacobian_mhd` and
 // `find_real_eigensystem`). Its conventions are those of the analytic one:
 // speeds in increasing order (the MHD speed order), modes.get(i, n) the i-th
-// right eigenvector, projectors.get(i, n) the i-th left one. Each vector is
-// scaled to unit Euclidean norm: find_real_eigensystem's vectors carry the
-// balancing factors, whose entries can reach 1e160 and overflow the squared
-// norms of the condition guard; the projector r_k l_k / (l_k.r_k) is
-// unchanged. Where the eigensystem cannot be computed (a non-finite input,
-// find_real_eigensystem throws, or a non-finite result) the analytic one is
-// kept at that point and reported.
+// right eigenvector, projectors.get(i, n) the i-th left one, used as returned
+// (biorthonormal: L = R^{-1}). Where the eigensystem cannot be computed (a
+// non-finite input, find_real_eigensystem throws, or a non-finite result) the
+// analytic one is kept at that point and reported.
 template <typename EquationOfStateType>
 void use_numerical_eigensystem(
     const gsl::not_null<tnsr::i<DataVector, 9>*> speeds,
@@ -398,29 +376,16 @@ void use_numerical_eigensystem(
     if (failed[pt]) {
       continue;
     }
-    std::array<double, 9> right_norms{};
-    std::array<double, 9> left_norms{};
-    bool ok = true;
-    for (size_t i = 0; ok and i < 9; ++i) {
-      gsl::at(right_norms, i) = scaled_norm(numeric_modes, i, pt);
-      gsl::at(left_norms, i) = scaled_norm(numeric_projectors, i, pt);
-      ok = std::isfinite(numeric_speeds.get(i)[pt]) and
-           gsl::at(right_norms, i) > 0.0 and
-           std::isfinite(gsl::at(right_norms, i)) and
-           gsl::at(left_norms, i) > 0.0 and
-           std::isfinite(gsl::at(left_norms, i));
-    }
-    if (not ok) {
+    if (not(finite_at(numeric_speeds, pt) and finite_at(numeric_modes, pt) and
+            finite_at(numeric_projectors, pt))) {
       report_failure("non-finite numerical eigensystem");
       continue;
     }
     for (size_t i = 0; i < 9; ++i) {
       speeds->get(i)[pt] = numeric_speeds.get(i)[pt];
       for (size_t n = 0; n < 9; ++n) {
-        modes->get(i, n)[pt] =
-            numeric_modes.get(i, n)[pt] / gsl::at(right_norms, i);
-        projectors->get(i, n)[pt] =
-            numeric_projectors.get(i, n)[pt] / gsl::at(left_norms, i);
+        modes->get(i, n)[pt] = numeric_modes.get(i, n)[pt];
+        projectors->get(i, n)[pt] = numeric_projectors.get(i, n)[pt];
       }
     }
   }
