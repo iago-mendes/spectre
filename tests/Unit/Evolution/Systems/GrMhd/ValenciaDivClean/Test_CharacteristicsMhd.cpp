@@ -15,6 +15,7 @@
 #include <sstream>
 #include <string>
 #include <type_traits>
+#include <vector>
 
 #include "Characteristics.hpp"
 #include "DataStructures/DataVector.hpp"
@@ -3495,13 +3496,208 @@ void test_slow_left_eigenvector_small_bn() {
 
 }  // namespace
 
+// Diagnostic for HLLEM's degeneracy treatment (docs/hllem in the research
+// repo): no-op unless SPECTRE_HLLEM_EIG_DIAG is set, then writes
+// hllem_eigensystem_diagnostic.tsv in the working directory. For states swept
+// through the regimes where HLLEM drops waves, it reports per wave the analytic
+// and the numeric (numerical_characteristics, find_real_eigensystem)
+// eigensystem: eigenvalue, gap to the nearest other eigenvalue, l.r, the
+// eigenvalue condition number |l||r|/|l.r|, and the residuals of A r = lambda r
+// and l A = lambda l relative to |A|_F |r| (|l|). Flat space, unit normal x,
+// ideal gas Gamma = 5/3.
+void diagnose_hllem_eigensystem() {
+  if (std::getenv("SPECTRE_HLLEM_EIG_DIAG") == nullptr) {
+    return;
+  }
+  const ScopedFpeState disable_fpes(false);
+  constexpr size_t num_points = 1;
+  const EquationsOfState::IdealFluid<true> eos(5.0 / 3.0, 0.0);
+  tnsr::ii<DataVector, 3, Frame::Inertial> metric{num_points, 0.0};
+  tnsr::II<DataVector, 3, Frame::Inertial> inv_metric{num_points, 0.0};
+  for (size_t i = 0; i < 3; ++i) {
+    metric.get(i, i) = 1.0;
+    inv_metric.get(i, i) = 1.0;
+  }
+  tnsr::i<DataVector, 3> normal{num_points, 0.0};
+  normal.get(0) = 1.0;
+  const Scalar<DataVector> ye{DataVector(num_points, 0.0)};
+
+  std::ofstream out("hllem_eigensystem_diagnostic.tsv",
+                    std::ios::out | std::ios::trunc);
+  out << std::setprecision(10);
+  out << "family\tparam\trho\tp\tsigma\tbn_frac\twave\tlam\tgap\tD\tkappa\t"
+         "res_r\tres_l\tnum_ok\tnum_lam\tnum_gap\tnum_kappa\tnum_res_r\t"
+         "num_res_l\tnum_error\n";
+
+  // One state: rho, p, v (3), B direction (3, normalized here), sigma =
+  // b^2 / (rho h) in the fluid frame is not used: |B| is given directly.
+  const auto run = [&](const std::string& family, const double param,
+                       const double rho_v, const double p_v,
+                       const std::array<double, 3>& v,
+                       const std::array<double, 3>& b) {
+    Scalar<DataVector> rho{DataVector(num_points, rho_v)};
+    const Scalar<DataVector> p{DataVector(num_points, p_v)};
+    const auto eps =
+        eos.specific_internal_energy_from_density_and_pressure(rho, p);
+    const auto h = hydro::relativistic_specific_enthalpy(rho, eps, p);
+    tnsr::I<DataVector, 3, Frame::Inertial> vel{num_points, 0.0};
+    tnsr::I<DataVector, 3, Frame::Inertial> mag{num_points, 0.0};
+    double v2 = 0.0;
+    double bmag = 0.0;
+    for (size_t i = 0; i < 3; ++i) {
+      vel.get(i) = gsl::at(v, i);
+      mag.get(i) = gsl::at(b, i);
+      v2 += square(gsl::at(v, i));
+      bmag += square(gsl::at(b, i));
+    }
+    bmag = std::sqrt(bmag);
+    const Scalar<DataVector> lorentz{
+        DataVector(num_points, 1.0 / std::sqrt(1.0 - v2))};
+    const double sigma = square(bmag) / (rho_v * get(h)[0]);
+
+    tnsr::i<DataVector, 9> speeds{num_points, 0.0};
+    grmhd::ValenciaDivClean::characteristic_speeds_mhd(
+        make_not_null(&speeds), vel, mag, rho, eps, lorentz, h, metric, normal,
+        eos);
+    tnsr::ij<DataVector, 9> modes{num_points, 0.0};
+    tnsr::IJ<DataVector, 9> projectors{num_points, 0.0};
+    grmhd::ValenciaDivClean::characteristic_eigenvectors_mhd(
+        make_not_null(&modes), make_not_null(&projectors), speeds, vel, mag,
+        rho, eps, lorentz, h, metric, normal, eos);
+    tnsr::iJ<DataVector, 9> jac{num_points, 0.0};
+    grmhd::ValenciaDivClean::flux_jacobian_mhd(make_not_null(&jac), vel, mag,
+                                               rho, eps, ye, lorentz, h, metric,
+                                               inv_metric, normal, eos);
+    double a_norm = 0.0;
+    for (size_t m = 0; m < 9; ++m) {
+      for (size_t n = 0; n < 9; ++n) {
+        a_norm += square(jac.get(m, n)[0]);
+      }
+    }
+    a_norm = std::sqrt(a_norm);
+
+    tnsr::i<DataVector, 9> num_speeds{num_points, 0.0};
+    tnsr::ij<DataVector, 9> num_modes{num_points, 0.0};
+    tnsr::IJ<DataVector, 9> num_projectors{num_points, 0.0};
+    bool num_ok = true;
+    std::string num_error = "-";
+    try {
+      grmhd::ValenciaDivClean::numerical_characteristics(
+          make_not_null(&num_speeds), make_not_null(&num_modes),
+          make_not_null(&num_projectors), vel, mag, rho, eps, ye, lorentz, h,
+          metric, inv_metric, normal, eos);
+    } catch (const std::exception& e) {
+      num_ok = false;
+      const std::string what = e.what();
+      num_error = what.find("Complex eigenvalue") != std::string::npos
+                      ? "complex_eigenvalue"
+                      : "other";
+    }
+
+    // per-wave quantities of an eigensystem (lambda, R, L)
+    const auto wave_stats = [&](const auto& lam, const auto& rv, const auto& lv,
+                                const size_t k) {
+      double gap = std::numeric_limits<double>::infinity();
+      for (size_t j = 0; j < 9; ++j) {
+        if (j != k) {
+          gap = std::min(gap, std::abs(lam.get(k)[0] - lam.get(j)[0]));
+        }
+      }
+      double d = 0.0;
+      double nl = 0.0;
+      double nr = 0.0;
+      for (size_t n = 0; n < 9; ++n) {
+        d += lv.get(k, n)[0] * rv.get(k, n)[0];
+        nl += square(lv.get(k, n)[0]);
+        nr += square(rv.get(k, n)[0]);
+      }
+      nl = std::sqrt(nl);
+      nr = std::sqrt(nr);
+      double res_r = 0.0;
+      double res_l = 0.0;
+      for (size_t m = 0; m < 9; ++m) {
+        double ar = 0.0;
+        double la = 0.0;
+        for (size_t n = 0; n < 9; ++n) {
+          ar += jac.get(m, n)[0] * rv.get(k, n)[0];
+          la += lv.get(k, n)[0] * jac.get(n, m)[0];
+        }
+        res_r += square(ar - lam.get(k)[0] * rv.get(k, m)[0]);
+        res_l += square(la - lam.get(k)[0] * lv.get(k, m)[0]);
+      }
+      return std::array<double, 5>{
+          gap, d, nl * nr / std::abs(d),
+          std::sqrt(res_r) / (a_norm * std::max(nr, 1.0e-300)),
+          std::sqrt(res_l) / (a_norm * std::max(nl, 1.0e-300))};
+    };
+    for (size_t k = 0; k < 9; ++k) {
+      const auto a = wave_stats(speeds, modes, projectors, k);
+      out << family << '\t' << param << '\t' << rho_v << '\t' << p_v << '\t'
+          << sigma << '\t' << gsl::at(b, 0) / bmag << '\t' << k << '\t'
+          << speeds.get(k)[0] << '\t' << a[0] << '\t' << a[1] << '\t' << a[2]
+          << '\t' << a[3] << '\t' << a[4] << '\t' << num_ok;
+      if (num_ok) {
+        const auto nmr = wave_stats(num_speeds, num_modes, num_projectors, k);
+        out << '\t' << num_speeds.get(k)[0] << '\t' << nmr[0] << '\t' << nmr[2]
+            << '\t' << nmr[3] << '\t' << nmr[4];
+      } else {
+        out << "\tnan\tnan\tnan\tnan\tnan";
+      }
+      out << '\t' << num_error << '\n';
+    }
+  };
+
+  // B with normal fraction f, tangential along y.
+  const auto field = [](const double magnitude, const double f) {
+    return std::array<double, 3>{magnitude * f,
+                                 magnitude * std::sqrt(1.0 - square(f)), 0.0};
+  };
+  std::vector<double> fractions{1.0};
+  for (int k = 1; k <= 12; ++k) {
+    fractions.push_back(std::pow(10.0, -k));
+  }
+  fractions.push_back(0.0);
+  const auto b_for_sigma = [&eos](const double rho, const double p,
+                                  const double sigma) {
+    const Scalar<DataVector> r{DataVector(1, rho)};
+    const Scalar<DataVector> pp{DataVector(1, p)};
+    const auto e =
+        eos.specific_internal_energy_from_density_and_pressure(r, pp);
+    const auto hh = hydro::relativistic_specific_enthalpy(r, e, pp);
+    return std::sqrt(sigma * rho * get(hh)[0]);
+  };
+  // Type I (B_n -> 0): the KHI's weak field across the shear layer, and a
+  // strong field.
+  for (const double f : fractions) {
+    run("typeI_khi", f, 1.0, 1.0, {{0.0, 0.5, 0.0}}, field(1.0e-3, f));
+    run("typeI_strong", f, 1.0, 0.1, {{0.1, 0.3, 0.0}},
+        field(b_for_sigma(1.0, 0.1, 1.0), f));
+  }
+  // Type II (B along n): sigma = 1, and the rotor's sigma = 10 with the rim
+  // velocity tangential.
+  for (const double f : fractions) {
+    const double g = std::sqrt(1.0 - square(f));  // B_n fraction for B_t = f
+    run("typeII_sigma1", f, 1.0, 0.1, {{0.1, 0.3, 0.0}},
+        field(b_for_sigma(1.0, 0.1, 1.0), g));
+    run("rotor_sigma10", f, 1.0, 0.1, {{0.0, 0.5, 0.0}},
+        field(b_for_sigma(1.0, 0.1, 10.0), g));
+  }
+  // Cold gas, oblique field.
+  for (int k = 0; k <= 8; ++k) {
+    const double p = std::pow(10.0, -k);
+    run("cold", p, 1.0, p, {{0.1, 0.3, 0.0}},
+        field(b_for_sigma(1.0, 1.0e-2, 0.1), 0.5));
+  }
+}
+
 SPECTRE_TEST_CASE("Unit.GrMhd.ValenciaDivClean.CharacteristicsMhd",
                   "[Unit][Evolution]") {
   const pypp::SetupLocalPythonEnvironment local_python_env{
       "Evolution/Systems/GrMhd/ValenciaDivClean"};
 
-  dump_wave_structure();  // no-op unless SPECTRE_WAVESTRUCT is set
-  bb2_error_sweep();      // no-op unless SPECTRE_BB2_SWEEP is set
+  dump_wave_structure();         // no-op unless SPECTRE_WAVESTRUCT is set
+  bb2_error_sweep();             // no-op unless SPECTRE_BB2_SWEEP is set
+  diagnose_hllem_eigensystem();  // no-op unless SPECTRE_HLLEM_EIG_DIAG is set
   const DataVector dv(5);
   test_quartic_rootfinding(dv);
   test_mhd_speeds_interlace();
