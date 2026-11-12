@@ -10,7 +10,6 @@
 #include <cstddef>
 #include <cstdlib>
 #include <exception>
-#include <iomanip>
 #include <ostream>
 #include <pup.h>
 
@@ -39,7 +38,6 @@
 #include "Utilities/ErrorHandling/Error.hpp"
 #include "Utilities/ErrorHandling/FloatingPointExceptions.hpp"
 #include "Utilities/Gsl.hpp"
-#include "Utilities/MakeString.hpp"
 #include "Utilities/Serialization/PupStlCpp17.hpp"
 
 namespace grmhd::ValenciaDivClean::BoundaryCorrections {
@@ -108,15 +106,6 @@ std::vector<size_t> restored_wave_indices(const HllemWaves waves) {
     default:
       ERROR("Unknown HllemWaves");
   }
-}
-
-// --- Fan admissibility guard (see where it is applied in dg_boundary_terms) --
-// SPECTRE_HLLEM_FAN_GUARD=0 turns the guard off, to reproduce runs made before
-// 2026-11-09 or to compare both from one binary and one checkpoint; unset or
-// any other value leaves it on. Read on every call, so a test can toggle it.
-bool fan_guard_enabled() {
-  const char* const value = std::getenv("SPECTRE_HLLEM_FAN_GUARD");
-  return value == nullptr or std::strtol(value, nullptr, 10) != 0;
 }
 
 // The face geometry at one point: the spatial metric gamma_ij, its inverse
@@ -227,28 +216,6 @@ double fan_guard_theta(const std::array<double, 8>& u_hll,
     }
   }
   return lower;
-}
-
-// Engagement counters. SPECTRE_HLLEM_STATS_EVERY=N prints this thread's
-// cumulative counts every N calls of dg_boundary_terms;
-// SPECTRE_HLLEM_FAN_GUARD_DUMP=N prints the first N limited faces of each
-// thread in full (both sides' primitives, the edge states, theta).
-struct FanGuardStats {
-  size_t calls = 0;
-  size_t faces = 0;
-  size_t limited = 0;
-  size_t to_hll = 0;
-  size_t dumped = 0;
-  std::array<size_t, 4> first_failure{};
-  double theta_sum = 0.0;
-};
-thread_local FanGuardStats fan_guard_stats{};
-
-size_t env_count(const char* const name) {
-  const char* const value = std::getenv(name);
-  return value == nullptr ? 0
-                          : static_cast<size_t>(
-                                std::max(0L, std::strtol(value, nullptr, 10)));
 }
 
 // One grid point of a tensor, as a tensor of one point.
@@ -393,24 +360,18 @@ void use_numerical_eigensystem(
 }  // namespace
 
 Hllem::Hllem(const HllemWaves waves_to_restore,
-             const bool use_complementary_projection,
              const double degeneracy_tolerance,
              const double magnetic_field_magnitude_for_hydro,
              const double light_speed_density_cutoff,
-             const std::optional<double> max_condition_number,
              const bool numeric_eigensystem, const Options::Context& context)
     : waves_to_restore_(waves_to_restore),
-      use_complementary_projection_(use_complementary_projection),
       degeneracy_tolerance_(degeneracy_tolerance),
       magnetic_field_magnitude_for_hydro_(magnetic_field_magnitude_for_hydro),
       light_speed_density_cutoff_(light_speed_density_cutoff),
-      max_condition_number_(max_condition_number),
       numeric_eigensystem_(numeric_eigensystem) {
-  if (max_condition_number_.has_value() and
-      not(*max_condition_number_ >= 1.0)) {
-    PARSE_ERROR(context,
-                "MaxConditionNumber must be at least 1 (or None), but is "
-                    << *max_condition_number_);
+  if (not(degeneracy_tolerance_ >= 0.0)) {
+    PARSE_ERROR(context, "DegeneracyTolerance must be non-negative, but is "
+                             << degeneracy_tolerance_);
   }
 }
 
@@ -423,11 +384,9 @@ std::unique_ptr<evolution::BoundaryCorrection> Hllem::get_clone() const {
 void Hllem::pup(PUP::er& p) {
   BoundaryCorrection::pup(p);
   p | waves_to_restore_;
-  p | use_complementary_projection_;
   p | degeneracy_tolerance_;
   p | magnetic_field_magnitude_for_hydro_;
   p | light_speed_density_cutoff_;
-  p | max_condition_number_;
   p | numeric_eigensystem_;
 }
 
@@ -646,14 +605,22 @@ void Hllem::dg_boundary_terms(
                                     -get(largest_ingoing_char_speed_ext));
   const DataVector lambda_min = min(0.0, get(largest_ingoing_char_speed_int),
                                     -get(largest_outgoing_char_speed_ext));
-  const DataVector inv_dl = 1.0 / max(lambda_max - lambda_min, 1.0e-30);
   const DataVector fast_lambda_max = max(0.0, get(fast_outgoing_char_speed_int),
                                          -get(fast_ingoing_char_speed_ext));
   const DataVector fast_lambda_min = min(0.0, get(fast_ingoing_char_speed_int),
                                          -get(fast_outgoing_char_speed_ext));
-  const DataVector fast_inv_dl =
-      1.0 / max(fast_lambda_max - fast_lambda_min, 1.0e-30);
-  const DataVector fast_lprod = fast_lambda_max * fast_lambda_min;
+  // 1 / (fan width), used only where the fan is two-sided (lambda_- < 0 <
+  // lambda_+), so the width is positive there.
+  DataVector inv_dl{num_points, 0.0};
+  DataVector fast_inv_dl{num_points, 0.0};
+  for (size_t pt = 0; pt < num_points; ++pt) {
+    if (lambda_max[pt] > lambda_min[pt]) {
+      inv_dl[pt] = 1.0 / (lambda_max[pt] - lambda_min[pt]);
+    }
+    if (fast_lambda_max[pt] > fast_lambda_min[pt]) {
+      fast_inv_dl[pt] = 1.0 / (fast_lambda_max[pt] - fast_lambda_min[pt]);
+    }
+  }
 
   // The face geometry: the mean of the two sides' lapse, shift and spatial
   // metric (on a DG face of a smooth background they are equal), the unit
@@ -902,244 +869,172 @@ void Hllem::dg_boundary_terms(
   du[7] = get(tilde_tau_ext) - get(tilde_tau_int);
   du[8] = get(tilde_phi_ext) - get(tilde_phi_int);
 
-  // Anti-diffusion uses the FAST (MHD) bounds -- consistent with the fast-speed
-  // MHD baseline above. The fast waves then sit at the fan edge (delta -> 0),
-  // so restoring them is a stable no-op instead of the +/-c over-restoration.
-  const DataVector coeff = fast_lprod * fast_inv_dl;
+  // Anti-diffusion, face point by face point. The waves are grouped into
+  // CLUSTERS by their speeds: neighbours in the (ascending) wave order whose
+  // speeds differ by less than DegeneracyTolerance belong to one cluster. A
+  // cluster is the unit of restoration: it is restored if it holds any wave
+  // of WavesToRestore and its mean speed lies inside the fan, with the
+  // Einfeldt coefficient delta of that speed (M&M Eqs. 59-63).
+  //  - A single wave: delta r (l.dU)/(l.r) with its own eigenvectors.
+  //  - One cluster of several waves on the face: the complementary projection
+  //    (Fedkiw, Merriman & Osher 1997) dU_C = dU - sum_{k not in C}
+  //    r_k (l_k.dU)/(l_k.r_k), restored as delta_C dU_C. It needs only the
+  //    eigenvectors OUTSIDE the cluster: inside a degenerate cluster the
+  //    analytic eigenvectors can be singular (B_n -> 0, or B along n with
+  //    c_s > v_A), the cluster's subspace is not. The divergence-cleaning
+  //    component of dU_C is kept on the HLL flux.
+  //  - Two or more clusters on the face: the complement cannot separate them
+  //    without a basis for one (FMO, Remark 3), so the numerical eigensystem
+  //    of the flux Jacobian is used at that point; its degenerate families
+  //    come with valid bases, and each cluster is restored wave by wave with
+  //    the cluster's delta. Where that fails the point keeps the HLL flux.
+  // With NumericEigensystem every point uses the numerical eigensystem, and
+  // every cluster is restored wave by wave. Where the fan is one-sided or
+  // empty (lambda_- lambda_+ = 0) the coefficient is zero and the flux is
+  // HLL's; a point whose anti-diffusion is not finite also keeps HLL's.
+  DataVector coeff{num_points, 0.0};
+  for (size_t pt = 0; pt < num_points; ++pt) {
+    const double lm = fast_lambda_min[pt];
+    const double lp = fast_lambda_max[pt];
+    if (lm < 0.0 and lp > 0.0) {
+      coeff[pt] = lp * lm / (lp - lm);
+    }
+  }
+  std::array<bool, 9> restorable{};
+  for (const size_t wave : restored_waves) {
+    gsl::at(restorable, wave) = true;
+  }
   std::array<DataVector, 9> antidiff{};
   for (size_t n = 0; n < 9; ++n) {
     gsl::at(antidiff, n) = DataVector{num_points, 0.0};
   }
-
-  // Per-wave guards. A restored wave is DROPPED at a point where its speed is
-  // within DegeneracyTolerance of another wave's, where |l_k.r_k| vanishes, or
-  // where its condition number exceeds the guard; its per-wave term is zero
-  // there and, with the complementary projection, it is restored as part of a
-  // block below. Waves outside the HLL fan are skipped but not dropped: there
-  // is nothing of theirs to restore (as in PLUTO's hllem.c, the Einfeldt
-  // coefficient assumes lambda_min <= lambda_k <= lambda_max, and
-  // anti-diffusing an out-of-fan wave is both inconsistent and unstable; with
-  // the fast bounds the fast waves land at the edge and are skipped here,
-  // their delta being 0 anyway -- exactly the intended no-op).
-  //
-  // characteristic_eigenvectors_mhd returns biorthogonal but NOT
-  // biorthonormal eigenvectors (l_k . r_k is not 1), so the spectral
-  // projection of a jump onto wave k is r_k (l_k.dU)/(l_k.r_k), NOT
-  // r_k (l_k.dU). Without the 1/(l_k.r_k) normalization each restored wave is
-  // scaled by l_k.r_k, which over/under-restores it and leaks a residual into
-  // the other characteristic fields -- producing spurious oscillations in
-  // regions that should stay flat (e.g. behind the contact on the isolated
-  // contact-wave test). Normalize by the diagonal, exactly as Marquina does.
-  std::array<DataVector, 9> delta{};
-  std::array<DataVector, 9> diagonal{};
-  std::array<DataVector, 9> dropped{};
-  std::array<DataVector, 9> wave_ok{};
-  for (size_t k = 0; k < 9; ++k) {
-    const DataVector& lam = phys_speeds.get(k);
-    const DataVector lambdap = max(lam, 0.0);
-    const DataVector lambdam = min(lam, 0.0);
-    gsl::at(delta, k) = 1.0 - lambdam / (fast_lambda_min - 1.0e-14) -
-                        lambdap / (fast_lambda_max + 1.0e-14);
-    gsl::at(diagonal, k) = DataVector{num_points, 0.0};
-    for (size_t n = 0; n < 9; ++n) {
-      gsl::at(diagonal, k) += projectors.get(k, n) * modes.get(k, n);
+  tnsr::i<DataVector, 9> point_speeds{size_t{1}};
+  tnsr::ij<DataVector, 9> point_modes{size_t{1}};
+  tnsr::IJ<DataVector, 9> point_projectors{size_t{1}};
+  for (size_t pt = 0; pt < num_points; ++pt) {
+    if (coeff[pt] == 0.0) {
+      continue;
     }
-    gsl::at(dropped, k) = DataVector{num_points, 0.0};
-    gsl::at(wave_ok, k) = DataVector{num_points, 0.0};
-  }
-  for (const size_t wave : restored_waves) {
-    const DataVector& lam = phys_speeds.get(wave);
-    DataVector& ok = gsl::at(wave_ok, wave);
-    DataVector& drop = gsl::at(dropped, wave);
-    ok = 1.0;
-    for (size_t pt = 0; pt < num_points; ++pt) {
-      if (lam[pt] >= fast_lambda_max[pt] or lam[pt] <= fast_lambda_min[pt]) {
-        ok[pt] = 0.0;
+    const double lm = fast_lambda_min[pt];
+    const double lp = fast_lambda_max[pt];
+    std::array<double, 9> lam{};
+    for (size_t k = 0; k < 9; ++k) {
+      gsl::at(lam, k) = phys_speeds.get(k)[pt];
+    }
+    // runs of (near-)equal speeds: wave k belongs to the run starting at
+    // first[k]
+    std::array<size_t, 9> first{};
+    size_t multi_wave_clusters = 0;
+    for (size_t k = 1; k < 9; ++k) {
+      if (std::abs(gsl::at(lam, k) - gsl::at(lam, k - 1)) <
+          degeneracy_tolerance_) {
+        gsl::at(first, k) = gsl::at(first, k - 1);
+        if (gsl::at(first, k) == k - 1) {
+          ++multi_wave_clusters;
+        }
+      } else {
+        gsl::at(first, k) = k;
       }
     }
-    for (size_t j = 0; j < 9; ++j) {
-      if (j == wave) {
+    // the eigensystem at this point
+    std::array<std::array<double, 9>, 9> right{};
+    std::array<std::array<double, 9>, 9> left{};
+    bool numeric = numeric_eigensystem_;
+    if (multi_wave_clusters >= 2 and not numeric_eigensystem_) {
+      try {
+        numerical_characteristics(
+            make_not_null(&point_speeds), make_not_null(&point_modes),
+            make_not_null(&point_projectors), point_of(v_avg, pt),
+            point_of(b_avg, pt), point_of(rho_avg, pt), point_of(eps_avg, pt),
+            point_of(ye_avg, pt), point_of(w_avg, pt),
+            point_of(enthalpy_avg, pt), point_of(spatial_metric_avg, pt),
+            point_of(inv_spatial_metric_avg, pt), point_of(unit_normal, pt),
+            equation_of_state);
+      } catch (const std::exception& /*e*/) {
         continue;
       }
-      for (size_t pt = 0; pt < num_points; ++pt) {
-        if (std::abs(lam[pt] - phys_speeds.get(j)[pt]) <
-            degeneracy_tolerance_) {
-          ok[pt] = 0.0;
-          drop[pt] = 1.0;
+      numeric = true;
+      for (size_t k = 0; k < 9; ++k) {
+        gsl::at(lam, k) = get(lapse_avg)[pt] * point_speeds.get(k)[0] -
+                          get(shift_dot_normal)[pt];
+        for (size_t n = 0; n < 9; ++n) {
+          gsl::at(gsl::at(right, k), n) = point_modes.get(k, n)[0];
+          gsl::at(gsl::at(left, k), n) = point_projectors.get(k, n)[0];
+        }
+      }
+    } else {
+      for (size_t k = 0; k < 9; ++k) {
+        for (size_t n = 0; n < 9; ++n) {
+          gsl::at(gsl::at(right, k), n) = modes.get(k, n)[pt];
+          gsl::at(gsl::at(left, k), n) = projectors.get(k, n)[pt];
         }
       }
     }
-    const DataVector& diag = gsl::at(diagonal, wave);
-    for (size_t pt = 0; pt < num_points; ++pt) {
-      if (not std::isfinite(diag[pt]) or std::abs(diag[pt]) < 1.0e-12) {
-        ok[pt] = 0.0;
-        drop[pt] = 1.0;
-      }
+    std::array<double, 9> du_pt{};
+    for (size_t n = 0; n < 9; ++n) {
+      gsl::at(du_pt, n) = gsl::at(du, n)[pt];
     }
-    // Conditioning guard: drop the wave where the norm of its spectral
-    // projector, |l| |r| / |l.r| (the eigenvalue condition number), exceeds
-    // MaxConditionNumber. Unlike the floor on |l.r|, this is invariant to the
-    // eigenvectors' normalization. Note what it measures on a cold gas: in
-    // conserved variables the contact and slow eigenvectors differ only at
-    // O(c_s), so their condition numbers are chi_e/c_s^2 and chi_e/(2 c_s^2)
-    // (chi_e = dp/d(rho eps)|_rho, Gamma - 1 for an ideal gas) on EVERY
-    // face -- 4e3 and 2e3 at p/rho = 1e-4 -- with the speeds well apart. The
-    // guard then trips everywhere, and what follows must be right: with the
-    // projection off the waves are simply not restored (HLL for them); with
-    // it on they are restored as ONE block with a common coefficient (below),
-    // which is the correct treatment of a nearly parallel group -- restored
-    // one by one, their coefficients differ by a few per cent and, times
-    // kappa, that amplifies any jump that is not a clean combination of
-    // eigenvectors (a boundary mismatch, floor rows) into a transverse-field
-    // drift. On a cold gas use the projection.
-    if (max_condition_number_.has_value()) {
-      DataVector norm_l{num_points, 0.0};
-      DataVector norm_r{num_points, 0.0};
+    // the spectral projection of dU onto wave k: (l_k.dU)/(l_k.r_k)
+    const auto strength = [&left, &right, &du_pt](const size_t k) {
+      double ldu = 0.0;
+      double lr = 0.0;
       for (size_t n = 0; n < 9; ++n) {
-        norm_l += square(projectors.get(wave, n));
-        norm_r += square(modes.get(wave, n));
+        ldu += gsl::at(gsl::at(left, k), n) * gsl::at(du_pt, n);
+        lr += gsl::at(gsl::at(left, k), n) * gsl::at(gsl::at(right, k), n);
       }
-      for (size_t pt = 0; pt < num_points; ++pt) {
-        if (ok[pt] > 0.0 and not(sqrt(norm_l[pt] * norm_r[pt]) <=
-                                 *max_condition_number_ * std::abs(diag[pt]))) {
-          ok[pt] = 0.0;
-          drop[pt] = 1.0;
-        }
+      return ldu / lr;
+    };
+    std::array<double, 9> a{};
+    for (size_t start = 0; start < 9;) {
+      size_t end = start + 1;
+      while (end < 9 and gsl::at(first, end) == start) {
+        ++end;
       }
-    }
-  }
-
-  // With the complementary projection, a dropped wave's degenerate
-  // neighbours -- any of the nine, restored or not -- belong to the same
-  // CLUSTER: at a genuine collapse they cannot be told apart, so the block
-  // below covers all of them. A restored wave within DegeneracyTolerance of a
-  // dropped one has been dropped itself by the symmetric speed-gap test, so
-  // the clustering changes no per-wave term.
-  std::array<DataVector, 9> in_cluster = dropped;
-  DataVector any_cluster{num_points, 0.0};
-  if (use_complementary_projection_) {
-    for (size_t k = 0; k < 9; ++k) {
-      const DataVector& drop = gsl::at(dropped, k);
-      for (size_t j = 0; j < 9; ++j) {
-        if (j == k) {
-          continue;
-        }
-        for (size_t pt = 0; pt < num_points; ++pt) {
-          if (drop[pt] > 0.0 and
-              std::abs(phys_speeds.get(k)[pt] - phys_speeds.get(j)[pt]) <
-                  degeneracy_tolerance_) {
-            gsl::at(in_cluster, j)[pt] = 1.0;
+      bool restore = false;
+      double mean_speed = 0.0;
+      for (size_t k = start; k < end; ++k) {
+        restore = restore or gsl::at(restorable, k);
+        mean_speed += gsl::at(lam, k);
+      }
+      mean_speed /= static_cast<double>(end - start);
+      if (restore and lm < mean_speed and mean_speed < lp) {
+        const double delta = 1.0 - std::min(mean_speed, 0.0) / lm -
+                             std::max(mean_speed, 0.0) / lp;
+        if (end - start == 1 or numeric) {
+          for (size_t k = start; k < end; ++k) {
+            const double w = delta * strength(k);
+            for (size_t n = 0; n < 9; ++n) {
+              gsl::at(a, n) += w * gsl::at(gsl::at(right, k), n);
+            }
+          }
+        } else {
+          std::array<double, 9> du_cluster = du_pt;
+          for (size_t j = 0; j < 9; ++j) {
+            if (j >= start and j < end) {
+              continue;
+            }
+            const double w = strength(j);
+            for (size_t n = 0; n < 9; ++n) {
+              gsl::at(du_cluster, n) -= w * gsl::at(gsl::at(right, j), n);
+            }
+          }
+          du_cluster[8] = 0.0;
+          for (size_t n = 0; n < 9; ++n) {
+            gsl::at(a, n) += delta * gsl::at(du_cluster, n);
           }
         }
       }
+      start = end;
     }
-    for (size_t k = 0; k < 9; ++k) {
-      any_cluster = max(any_cluster, gsl::at(in_cluster, k));
-    }
-  }
-
-  // Per-wave anti-diffusion for the restored internal waves, each carried by
-  // its own Einfeldt coefficient.
-  for (const size_t wave : restored_waves) {
-    const DataVector ok =
-        gsl::at(wave_ok, wave) * (1.0 - gsl::at(in_cluster, wave));
-    // 1/diag where ok, else 0. Selected per point: ok / (diag + (1 - ok))
-    // divides 0 by 0 (FE_INVALID) at a dropped wave whose diag is exactly -1,
-    // e.g. unit eigenvectors with l = -r. The same value wherever that
-    // expression is finite.
-    DataVector inv_diagonal{num_points, 0.0};
-    for (size_t pt = 0; pt < num_points; ++pt) {
-      if (ok[pt] > 0.0) {
-        inv_diagonal[pt] = 1.0 / gsl::at(diagonal, wave)[pt];
-      }
-    }
-    DataVector ldu{num_points, 0.0};
+    bool finite = true;
     for (size_t n = 0; n < 9; ++n) {
-      ldu += projectors.get(wave, n) * gsl::at(du, n);
+      finite = finite and std::isfinite(gsl::at(a, n));
     }
-    const DataVector w = coeff * gsl::at(delta, wave) * ldu * inv_diagonal;
-    for (size_t n = 0; n < 9; ++n) {
-      gsl::at(antidiff, n) += w * modes.get(wave, n);
-    }
-  }
-
-  if (use_complementary_projection_) {
-    // Complementary-projection fallback (Fedkiw-Merriman-Osher 1997) for the
-    // dropped clusters. Where a restored wave collapsed above, its individual
-    // eigenvector is unusable, so its per-wave term was dropped (leaving
-    // plain HLL there -- exactly the M&M "HLLEM == HLL" behaviour when slow
-    // modes sit on the contact). Instead, restore the cluster it belongs to
-    // as ONE block via the complement of every wave OUTSIDE the cluster,
-    //   P_cluster . dU = dU - sum_{k not in cluster} r_k (l_k.dU)/(l_k.r_k),
-    // carried by a single Einfeldt coefficient, the smallest over the cluster:
-    // at a genuine collapse the cluster shares one speed and this is that
-    // speed's coefficient; where a wave was dropped on conditioning grounds
-    // with its neighbours apart, no wave is restored harder than its own
-    // coefficient would. Waves outside the cluster keep their own per-wave
-    // terms, or none if they are not restored.
-    //
-    // Before 2026-11-05 the complement ran over the fast/GLM waves {0,1,7,8}
-    // alone and the block replaced the whole anti-diffusion with the
-    // CONTACT's coefficient. That re-restored every surviving wave: on a cold
-    // tube (p/rho = 1e-4), where the guard had dropped the slow pair and the
-    // contact, the Alfven pair at the fan edge was left about 1 % of its
-    // upwind dissipation and the run blew up. The old and new blocks agree
-    // where the dropped set is the whole fluid cluster at the contact speed
-    // (the weak-field Kelvin-Helmholtz case the block was written for).
-    //
-    // The GLM waves {0,8} travel at the light speed, outside the fluid fan;
-    // projecting them out leaves their part of dU on the HLL flux. The
-    // eigenvectors are biorthogonal but not biorthonormal, so the projection
-    // onto a wave is r_k (l_k.dU)/(l_k.r_k); where |l_k.r_k| < 1e-12 for a
-    // wave outside the cluster the block is not applied at that point.
-    std::array<DataVector, 9> cdu = du;
-    DataVector complement_ok{num_points, 1.0};
-    DataVector delta_block{num_points, 2.0};
-    for (size_t k = 0; k < 9; ++k) {
-      DataVector ldu{num_points, 0.0};
+    if (finite) {
       for (size_t n = 0; n < 9; ++n) {
-        ldu += projectors.get(k, n) * gsl::at(du, n);
-      }
-      const DataVector& diag = gsl::at(diagonal, k);
-      for (size_t pt = 0; pt < num_points; ++pt) {
-        if (gsl::at(in_cluster, k)[pt] > 0.0) {
-          delta_block[pt] = std::min(delta_block[pt], gsl::at(delta, k)[pt]);
-          continue;
-        }
-        if (not std::isfinite(diag[pt]) or std::abs(diag[pt]) < 1.0e-12) {
-          complement_ok[pt] = 0.0;
-          continue;
-        }
-        const double strength = ldu[pt] / diag[pt];
-        for (size_t n = 0; n < 9; ++n) {
-          gsl::at(cdu, n)[pt] -= strength * modes.get(k, n)[pt];
-        }
+        gsl::at(antidiff, n)[pt] = coeff[pt] * gsl::at(a, n);
       }
     }
-    // Keep the divergence-cleaning scalar phi (index 8) on the HLL flux.
-    cdu[8] = DataVector{num_points, 0.0};
-    for (size_t n = 0; n < 9; ++n) {
-      for (size_t pt = 0; pt < num_points; ++pt) {
-        if (any_cluster[pt] > 0.0 and complement_ok[pt] > 0.0) {
-          gsl::at(antidiff, n)[pt] +=
-              coeff[pt] * std::max(delta_block[pt], 0.0) * gsl::at(cdu, n)[pt];
-        }
-      }
-    }
-  }
-
-  // mask: apply the anti-diffusion only where the eigensystem is finite;
-  // elsewhere keep the (conservative) HLL flux.
-  DataVector mask{num_points, 1.0};
-  for (size_t i = 0; i < num_points; ++i) {
-    bool ok = true;
-    for (size_t n = 0; ok and n < 9; ++n) {
-      ok = ok and std::isfinite(gsl::at(antidiff, n)[i]);
-    }
-    mask[i] = ok ? 1.0 : 0.0;
-  }
-  for (size_t n = 0; n < 9; ++n) {
-    gsl::at(antidiff, n) *= mask;
   }
 
   // Fan admissibility guard (2026-11-09). With the numerical flux F* across
@@ -1176,21 +1071,13 @@ void Hllem::dg_boundary_terms(
   // waves, takes the GLM fan's middle value (the baseline's light-speed HLL
   // state, exact for the linear GLM subsystem), and A's normal field
   // component, zero for every fluid wave, is dropped.
-  if (fan_guard_enabled()) {
-    static const bool reported_on = [] {
-      Parallel::printf("Hllem: fan admissibility guard ON\n");
-      return true;
-    }();
-    (void)reported_on;
-    FanGuardStats& stats = fan_guard_stats;
-    const size_t dump_limit = env_count("SPECTRE_HLLEM_FAN_GUARD_DUMP");
+  {
     std::array<double, 8> u_hll{};
     std::array<double, 8> a{};
     for (size_t pt = 0; pt < num_points; ++pt) {
-      if (coeff[pt] == 0.0 or mask[pt] == 0.0) {
+      if (coeff[pt] == 0.0) {
         continue;
       }
-      ++stats.faces;
       const double s_min = fast_lambda_min[pt];
       const double s_max = fast_lambda_max[pt];
       const double inv_width = fast_inv_dl[pt];
@@ -1253,82 +1140,11 @@ void Hllem::dg_boundary_terms(
       const double theta =
           fan_guard_theta(u_hll, a, weight_int, weight_ext, geometry);
       if (theta < 1.0) {
-        ++stats.limited;
-        stats.theta_sum += theta;
-        if (theta == 0.0) {
-          ++stats.to_hll;
-        }
-        // the lowest-numbered test either half fails at theta = 1
-        const auto halves =
-            fan_half_averages(u_hll, a, weight_int, weight_ext, 1.0);
-        const int failure_int = fan_state_failure(halves[0], geometry);
-        const int failure_ext = fan_state_failure(halves[1], geometry);
-        const int failure =
-            failure_int == 0
-                ? failure_ext
-                : (failure_ext == 0 ? failure_int
-                                    : std::min(failure_int, failure_ext));
-        ++gsl::at(stats.first_failure, static_cast<size_t>(failure));
-        if (stats.dumped < dump_limit) {
-          ++stats.dumped;
-          const auto side = [pt](const Scalar<DataVector>& rho,
-                                 const Scalar<DataVector>& p,
-                                 const tnsr::I<DataVector, 3>& v,
-                                 const tnsr::I<DataVector, 3>& b) {
-            return MakeString{} << std::scientific << std::setprecision(16)
-                                << "rho " << get(rho)[pt] << " p " << get(p)[pt]
-                                << " v (" << v.get(0)[pt] << ", "
-                                << v.get(1)[pt] << ", " << v.get(2)[pt]
-                                << ") B (" << b.get(0)[pt] << ", "
-                                << b.get(1)[pt] << ", " << b.get(2)[pt] << ")";
-          };
-          const auto state_string = [](const std::array<double, 8>& s) {
-            return MakeString{} << std::scientific << std::setprecision(6)
-                                << "S (" << s[0] << ", " << s[1] << ", " << s[2]
-                                << ") B (" << s[3] << ", " << s[4] << ", "
-                                << s[5] << ") D " << s[6] << " Tau " << s[7];
-          };
-          Parallel::printf(
-              "Hllem fan guard: theta %.6e (failed test %d at theta 1), "
-              "normal (%g, %g, %g), fan [%.6e, %.6e]\n  int %s\n  ext %s\n"
-              "  U_hll %s\n  half_int %s\n  half_ext %s\n",
-              theta, failure, unit_normal.get(0)[pt], unit_normal.get(1)[pt],
-              unit_normal.get(2)[pt], s_min, s_max,
-              std::string(side(rest_mass_density_int, pressure_int,
-                               spatial_velocity_int, tilde_b_int)),
-              std::string(side(rest_mass_density_ext, pressure_ext,
-                               spatial_velocity_ext, tilde_b_ext)),
-              std::string(state_string(u_hll)),
-              std::string(state_string(halves[0])),
-              std::string(state_string(halves[1])));
-        }
         for (size_t n = 0; n < 9; ++n) {
           gsl::at(antidiff, n)[pt] *= theta;
         }
       }
     }
-    ++stats.calls;
-    if (const size_t every = env_count("SPECTRE_HLLEM_STATS_EVERY");
-        every > 0 and stats.calls % every == 0) {
-      Parallel::printf(
-          "Hllem fan guard (one thread, %zu calls): %zu faces, %zu limited "
-          "(%.3e of faces; failed test D %zu, Tau %zu, E %zu), %zu to HLL, "
-          "mean theta when limited %.4f\n",
-          stats.calls, stats.faces, stats.limited,
-          static_cast<double>(stats.limited) /
-              static_cast<double>(std::max(stats.faces, size_t{1})),
-          stats.first_failure[1], stats.first_failure[2],
-          stats.first_failure[3], stats.to_hll,
-          stats.theta_sum /
-              static_cast<double>(std::max(stats.limited, size_t{1})));
-    }
-  } else {
-    static const bool reported_off = [] {
-      Parallel::printf(
-          "Hllem: fan admissibility guard OFF (SPECTRE_HLLEM_FAN_GUARD=0)\n");
-      return true;
-    }();
-    (void)reported_off;
   }
 
   // G_HLLEM = G_HLL - antidiff, so subtract from the HLL boundary correction.
@@ -1343,13 +1159,10 @@ void Hllem::dg_boundary_terms(
 
 bool operator==(const Hllem& lhs, const Hllem& rhs) {
   return lhs.waves_to_restore_ == rhs.waves_to_restore_ and
-         lhs.use_complementary_projection_ ==
-             rhs.use_complementary_projection_ and
          lhs.degeneracy_tolerance_ == rhs.degeneracy_tolerance_ and
          lhs.magnetic_field_magnitude_for_hydro_ ==
              rhs.magnetic_field_magnitude_for_hydro_ and
          lhs.light_speed_density_cutoff_ == rhs.light_speed_density_cutoff_ and
-         lhs.max_condition_number_ == rhs.max_condition_number_ and
          lhs.numeric_eigensystem_ == rhs.numeric_eigensystem_;
 }
 bool operator!=(const Hllem& lhs, const Hllem& rhs) { return not(lhs == rhs); }

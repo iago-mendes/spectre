@@ -91,11 +91,6 @@ enum class HllemWaves {
   /// HLL formula. A deviation of the opposite sign, or one larger than the
   /// envelope difference accounts for, is a bug. Pinned down in
   /// `Test_Hllem.cpp`, `test_no_restored_waves_reduces_to_hll`.
-  ///
-  /// `UseComplementaryProjection` has no effect here. The complement fallback
-  /// fires only at points where a RESTORED wave was dropped, and with no
-  /// restored waves no point is ever flagged, so `None` is the HLL flux with
-  /// the projection either on or off.
   None,
   /// ONLY the two slow-magnetosonic waves, `MhdSpeed` 3 and 5. No contact, no
   /// Alfven, no fast.
@@ -125,6 +120,9 @@ enum class HllemWaves {
   /// a state, exactly as `ContactAlfven` was observed to be bitwise identical
   /// to `Contact`. Where \f$B_n \neq 0\f$ the two waves are restored
   /// normally and this is an ordinary (if unusual) wave set.
+  ///
+  /// (The paragraphs above and below describe the speed-gap drop rule
+  /// removed on 2026-11-12; degenerate waves are now restored as a cluster.)
   ///
   /// MEASURED in `Test_Hllem.cpp`, and the result is stronger and less
   /// flattering to the framing above: \f$B_n = 0\f$ is Anton et al.'s Type I
@@ -161,17 +159,16 @@ std::ostream& operator<<(std::ostream& os, HllemWaves waves);
  * `grmhd::ValenciaDivClean::characteristic_eigenvectors_mhd`, so its quality is
  * a direct function of the eigenvector quality -- the point of the comparison
  * against classical (Anile/Komissarov/Anton) HLLEM. The eigensystem is
- * evaluated at the arithmetic-average state so the flux is conservative. Each
- * restored wave carries its own Einfeldt coefficient and is skipped where it
- * leaves the HLL fan or collapses onto a neighbour (its analytic eigenvector is
- * then ill-conditioned) -- matching PLUTO's per-wave HLLEM. As a consequence,
- * where the slow/Alfven modes sit on the contact (e.g. the weakly magnetized 2D
- * Kelvin-Helmholtz test) they are dropped and HLLEM reduces to HLL, exactly the
- * behaviour reported by M&M; a field strong enough to separate the slow modes
- * is needed to see them restored. The optional complementary projection
- * (`UseComplementaryProjection`) that would instead restore the collapsed
- * subspace as a block is disabled by default because it removes the dissipation
- * that stabilizes those transverse modes at sharp shears (see its help string).
+ * evaluated at the arithmetic-average state so the flux is conservative.
+ * Degenerate waves are handled by CLUSTERS: neighbouring speeds closer than
+ * `DegeneracyTolerance` form one cluster, restored as a unit with the Einfeldt
+ * coefficient of its mean speed if it holds a wave of `WavesToRestore` and lies
+ * inside the fan. A single cluster on a face is restored by the complementary
+ * projection (Fedkiw, Merriman & Osher 1997), which needs only the eigenvectors
+ * outside it -- inside a degenerate cluster the analytic ones can be singular.
+ * Two or more clusters on a face use the numerical eigensystem of the flux
+ * Jacobian there. No wave is dropped; the fan admissibility guard limits the
+ * anti-diffusion where a half-fan average would be unphysical.
  * The HLL part is `Hll`'s flux, with its bounds: each side's own
  * fast-magnetosonic speed (lapse, shift and spatial metric included) for the
  * MHD variables, and the light speed for the divergence-cleaning subsystem.
@@ -236,34 +233,12 @@ class Hllem final : public evolution::BoundaryCorrection {
   struct DegeneracyTolerance {
     using type = double;
     static type lower_bound() { return 0.0; }
-    // At 1e-4, HLLEM with all waves restored runs the magnetized Del Zanna jet
-    // to completion, and the Balsara 1-4 shock tubes give the same results, to
-    // round-off, as with exactly degenerate slow speeds. At 1e-10 the guard
-    // keeps more near-degenerate slow waves and the jet aborts. Values between
-    // 1e-10 and 1e-4 have not been tested.
-    static type suggested_value() { return 1.0e-4; }
+    static type suggested_value() { return 1.0e-10; }
     static constexpr Options::String help = {
-        "Speed-gap below which neighbouring waves are treated as degenerate "
-        "and handled by the complementary projection (or dropped, without "
-        "it)."};
-  };
-  struct UseComplementaryProjection {
-    static constexpr Options::String help = {
-        "If true, at points where a restored wave collapses onto a neighbour "
-        "(its individual analytic eigenvector is ill-conditioned) restore the "
-        "whole fluid subspace as one block via the complement of the "
-        "well-conditioned fast eigenvectors, instead of dropping the wave (HLL "
-        "there). Composes with WavesToRestore. WARNING: unlike Marquina (whose "
-        "complement is upwind/dissipative), the HLLEM block complement removes "
-        "the numerical dissipation from the collapsed slow/Alfven transverse "
-        "modes, which is unstable at sharp relativistic shear layers -- leave "
-        "false and rely on the per-wave path (which matches PLUTO's HLLEM). "
-        "The block covers the dropped wave's degenerate cluster (every wave "
-        "within DegeneracyTolerance of it, restored or not), is the "
-        "complement of every wave outside the cluster, and carries the "
-        "smallest Einfeldt coefficient over the cluster; waves outside the "
-        "cluster keep their own per-wave terms."};
-    using type = bool;
+        "Speed gap below which neighbouring waves form one degenerate cluster, "
+        "restored as a unit (by the complementary projection if it is the only "
+        "cluster on the face, by the numerical eigensystem if there are "
+        "several)."};
   };
   struct MagneticFieldMagnitudeForHydro {
     static constexpr Options::String help = {
@@ -277,20 +252,6 @@ class Hllem final : public evolution::BoundaryCorrection {
         "the characteristic speeds."};
     using type = double;
   };
-  struct MaxConditionNumber {
-    using type = Options::Auto<double, Options::AutoLabel::None>;
-    static constexpr Options::String help = {
-        "Drop a restored wave where its eigenvalue condition number "
-        "|l| |r| / |l.r| exceeds this value (at least 1). None disables the "
-        "check. On a cold gas (p/rho below about 1e-3) the contact and slow "
-        "waves exceed 1e3 on every face -- their condition numbers are "
-        "chi_e/c_s^2 and chi_e/(2 c_s^2), set by the equation of state -- so "
-        "there the guard trips everywhere: with UseComplementaryProjection "
-        "false they are then not restored (HLL for them), with it true they "
-        "are restored as one block with a common coefficient, which is the "
-        "right treatment of a nearly parallel group. Use the projection on a "
-        "cold gas."};
-  };
   struct NumericEigensystem {
     using type = bool;
     static constexpr Options::String help = {
@@ -299,11 +260,9 @@ class Hllem final : public evolution::BoundaryCorrection {
         "find_real_eigensystem) instead of the analytic one. Where it cannot "
         "be computed, the analytic eigensystem is kept at that point."};
   };
-  using options =
-      tmpl::list<WavesToRestore, UseComplementaryProjection,
-                 DegeneracyTolerance, MagneticFieldMagnitudeForHydro,
-                 LightSpeedDensityCutoff, MaxConditionNumber,
-                 NumericEigensystem>;
+  using options = tmpl::list<WavesToRestore, DegeneracyTolerance,
+                             MagneticFieldMagnitudeForHydro,
+                             LightSpeedDensityCutoff, NumericEigensystem>;
   static constexpr Options::String help = {
       "Computes the HLLEM boundary correction term for the GRMHD system."};
 
@@ -314,11 +273,10 @@ class Hllem final : public evolution::BoundaryCorrection {
   Hllem& operator=(Hllem&&) = default;
   ~Hllem() override = default;
 
-  Hllem(HllemWaves waves_to_restore, bool use_complementary_projection,
-        double degeneracy_tolerance, double magnetic_field_magnitude_for_hydro,
-        double light_speed_density_cutoff,
-        std::optional<double> max_condition_number = std::nullopt,
-        bool numeric_eigensystem = false, const Options::Context& context = {});
+  Hllem(HllemWaves waves_to_restore, double degeneracy_tolerance,
+        double magnetic_field_magnitude_for_hydro,
+        double light_speed_density_cutoff, bool numeric_eigensystem = false,
+        const Options::Context& context = {});
 
   /// \cond
   explicit Hllem(CkMigrateMessage* /*unused*/);
@@ -507,13 +465,11 @@ class Hllem final : public evolution::BoundaryCorrection {
   friend bool operator==(const Hllem& lhs, const Hllem& rhs);
 
   HllemWaves waves_to_restore_{HllemWaves::All};
-  bool use_complementary_projection_{false};
   double degeneracy_tolerance_{std::numeric_limits<double>::signaling_NaN()};
   double magnetic_field_magnitude_for_hydro_{
       std::numeric_limits<double>::signaling_NaN()};
   double light_speed_density_cutoff_{
       std::numeric_limits<double>::signaling_NaN()};
-  std::optional<double> max_condition_number_{};
   bool numeric_eigensystem_{false};
 };
 bool operator!=(const Hllem& lhs, const Hllem& rhs);

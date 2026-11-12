@@ -352,8 +352,7 @@ void test_strong_blast_states_stay_finite() {
           const auto state_ext =
               make_state(0.1, 1.0, velocity_ext, magnetic_field,
                          adiabatic_index, num_points);
-          const bc::Hllem solver{bc::HllemWaves::All, false, 1.0e-10, 1.0e-30,
-                                 1.0e-8};
+          const bc::Hllem solver{bc::HllemWaves::All, 1.0e-10, 1.0e-30, 1.0e-8};
           const auto interior = package_interface_state(
               solver, state_int, normal_covector_int, normal_vector_int, lapse,
               shift, *equation_of_state);
@@ -434,7 +433,7 @@ void report_when_denominator_floors_bind() {
   get<0>(n_cov_e) = DataVector{num_points, -1.0};
   auto n_vec_e = tnsr::I<DataVector, 3>{num_points, 0.0};
   get<0>(n_vec_e) = DataVector{num_points, -1.0};
-  const bc::Hllem solver{bc::HllemWaves::All, false, 1.0e-10, 1.0e-30, 1.0e-8};
+  const bc::Hllem solver{bc::HllemWaves::All, 1.0e-10, 1.0e-30, 1.0e-8};
 
   struct Regime {
     std::string name;
@@ -540,7 +539,7 @@ void test_vanishing_tangential_field_stays_finite() {
     for (const auto waves :
          {bc::HllemWaves::All, bc::HllemWaves::ContactSlow,
           bc::HllemWaves::ContactAlfven, bc::HllemWaves::AllWithFast}) {
-      const bc::Hllem solver{waves, false, 1.0e-10, 1.0e-30, 1.0e-8};
+      const bc::Hllem solver{waves, 1.0e-10, 1.0e-30, 1.0e-8};
       CAPTURE(tangential_b);
       CAPTURE(waves);
       const auto interior = package_interface_state(
@@ -603,11 +602,8 @@ void test_vanishing_tangential_field_stays_finite() {
 //
 //   G(S) = G_HLL - K * sum_{k in S} delta_k (l_k . dU) r_k ,
 //
-// with each wave's term depending only on that wave. (The per-wave speed-gap
-// and conditioning guards are also per-wave: a wave is dropped at a point by
-// comparing its own speed against all nine speeds, never against the restored
-// SET. The one part that is not additive is the complementary projection, so
-// these runs use UseComplementaryProjection = false.) The wave sets are then
+// with each wave's term depending only on that wave, as long as no two speeds
+// coincide (no wave cluster). The wave sets are then
 // linearly related, and with restored_wave_indices as claimed --
 // Contact = {4}, Slow = {3,5}, Alfven = {2,6}, ContactSlow = {3,4,5},
 // ContactAlfven = {2,4,6}, All = {2,3,4,5,6}, None = {} -- the identities
@@ -644,7 +640,7 @@ void test_single_wave_pairs(
   }
 
   const auto run = [&](const bc::HllemWaves waves) {
-    const bc::Hllem solver{waves, false, 1.0e-10, 1.0e-30, 1.0e-8};
+    const bc::Hllem solver{waves, 1.0e-10, 1.0e-30, 1.0e-8};
     const auto interior = package_interface_state(
         solver, state_int, normal_covector_int, normal_vector_int, lapse, shift,
         equation_of_state);
@@ -708,6 +704,29 @@ void test_single_wave_pairs(
   CHECK(scale > 1.0e-8);
   Approx sum_approx = Approx::custom().epsilon(1.0e-11).scale(scale);
 
+  if (expect_degenerate_pairs) {
+    // B_n = 0 is Anton et al.'s Type I degeneracy: alfven- = slow- = entropy =
+    // slow+ = alfven+. The five fluid waves form ONE cluster, restored as a
+    // unit whenever the set holds any of them (by the complementary
+    // projection, which never uses the cluster's own, singular, analytic
+    // eigenvectors). So every set but `None` gives the same flux, bitwise,
+    // and it is not `None`'s.
+    double cluster_deviation = 0.0;
+    for (size_t n = 0; n < 10; ++n) {
+      CAPTURE(n);
+      CHECK(std::isfinite(gsl::at(all, n)));
+      CHECK(gsl::at(contact, n) == gsl::at(all, n));
+      CHECK(gsl::at(slow, n) == gsl::at(all, n));
+      CHECK(gsl::at(alfven, n) == gsl::at(all, n));
+      CHECK(gsl::at(contact_slow, n) == gsl::at(all, n));
+      CHECK(gsl::at(contact_alfven, n) == gsl::at(all, n));
+      cluster_deviation = std::max(
+          cluster_deviation, std::abs(gsl::at(all, n) - gsl::at(none, n)));
+    }
+    CAPTURE(cluster_deviation);
+    CHECK(cluster_deviation > 1.0e-3 * scale);
+    return;
+  }
   double slow_deviation = 0.0;
   double alfven_deviation = 0.0;
   for (size_t n = 0; n < 10; ++n) {
@@ -731,30 +750,7 @@ void test_single_wave_pairs(
   CAPTURE(slow_deviation);
   CAPTURE(alfven_deviation);
 
-  if (expect_degenerate_pairs) {
-    // B_n = 0 is Anton et al.'s TYPE I degeneracy, and the measured result is
-    // stronger than the one this case was written to check. It is not only the
-    // Alfven pair that collapses onto the entropy speed there:
-    // alfven- = slow- = entropy = slow+ = alfven+, so the DegeneracyTolerance
-    // speed-gap guard drops the SLOW pair as well, at every point. Both
-    // `Alfven` and `Slow` are then EXACTLY `None` -- checked here bit for bit,
-    // not to a tolerance.
-    //
-    // That is worth stating plainly, because "B_n = 0 makes the Alfven waves
-    // inert" reads as if it singled the Alfven waves out. It does not. On a
-    // face whose normal is perpendicular to the field, HLLEM restores the
-    // contact and nothing else whatever `WavesToRestore` says. The Del Zanna
-    // jet's slow-wave failure therefore cannot be happening on such a face; it
-    // needs faces where B_n != 0, which is the other case below.
-    for (size_t n = 0; n < 10; ++n) {
-      CAPTURE(n);
-      CHECK(gsl::at(alfven, n) == gsl::at(none, n));
-      CHECK(gsl::at(slow, n) == gsl::at(none, n));
-      CHECK(gsl::at(contact_slow, n) == gsl::at(contact, n));
-      CHECK(gsl::at(contact_alfven, n) == gsl::at(contact, n));
-      CHECK(gsl::at(all, n) == gsl::at(contact, n));
-    }
-  } else {
+  {
     // The slow pair is live here: `Slow` is not a relabelling of `None`.
     CHECK(slow_deviation > 1.0e-3 * scale);
     CHECK(alfven_deviation > 1.0e-3 * scale);
@@ -815,7 +811,7 @@ void test_stationary_contact_is_exact(const double density_ratio,
   for (const auto waves :
        {bc::HllemWaves::Contact, bc::HllemWaves::ContactSlow,
         bc::HllemWaves::ContactAlfven, bc::HllemWaves::All}) {
-    const bc::Hllem solver{waves, false, 1.0e-10, 1.0e-30, 1.0e-8};
+    const bc::Hllem solver{waves, 1.0e-10, 1.0e-30, 1.0e-8};
     const auto interior = package_interface_state(
         solver, state_int, normal_covector_int, normal_vector_int, lapse, shift,
         *equation_of_state);
@@ -926,7 +922,7 @@ void test_fast_speeds_are_packaged_per_side() {
   const auto state_light = make_state(0.1, 1.0, velocity, magnetic_field,
                                       adiabatic_index, num_points);
 
-  const bc::Hllem solver{bc::HllemWaves::All, false, 1.0e-10, 1.0e-30, 1.0e-8};
+  const bc::Hllem solver{bc::HllemWaves::All, 1.0e-10, 1.0e-30, 1.0e-8};
   const auto dense =
       package_interface_state(solver, state_dense, normal_covector,
                               normal_vector, lapse, shift, *equation_of_state);
@@ -1020,8 +1016,7 @@ void test_no_restored_waves_reduces_to_hll(
   get<0>(normal_vector_ext) = DataVector{num_points, -1.0};
 
   const bc::Hll hll_solver{1.0e-30, 1.0e-8};
-  const bc::Hllem hllem_none{bc::HllemWaves::None, false, 1.0e-10, 1.0e-30,
-                             1.0e-8};
+  const bc::Hllem hllem_none{bc::HllemWaves::None, 1.0e-10, 1.0e-30, 1.0e-8};
 
   const auto hllem_int = package_interface_state(
       hllem_none, state_int, normal_covector_int, normal_vector_int, lapse,
@@ -1210,10 +1205,8 @@ void test_no_restored_waves_reduces_to_hll(
         ::dg::Formulation::StrongInertial);
     return flatten_correction(c_d, c_ye, c_tau, c_phi, c_s, c_b);
   };
-  const auto run_hllem = [&](const bc::HllemWaves waves,
-                             const bool complementary_projection) {
-    const bc::Hllem solver{waves, complementary_projection, 1.0e-10, 1.0e-30,
-                           1.0e-8};
+  const auto run_hllem = [&](const bc::HllemWaves waves) {
+    const bc::Hllem solver{waves, 1.0e-10, 1.0e-30, 1.0e-8};
     Scalar<DataVector> c_d{num_points, 0.0}, c_ye{num_points, 0.0},
         c_tau{num_points, 0.0}, c_phi{num_points, 0.0};
     tnsr::i<DataVector, 3> c_s{num_points, 0.0};
@@ -1249,7 +1242,7 @@ void test_no_restored_waves_reduces_to_hll(
 
   const std::array<double, 10> hll_correction = run_hll();
   const std::array<double, 10> none_correction =
-      run_hllem(bc::HllemWaves::None, false);
+      run_hllem(bc::HllemWaves::None);
 
   // The scale every deviation is measured against: the HLL diffusion this
   // interface actually suffers. If it were tiny the test would pass trivially.
@@ -1298,18 +1291,6 @@ void test_no_restored_waves_reduces_to_hll(
       "HLL diffusion scale %.3e\n",
       none_deviation, envelope_difference, scale);
 
-  // `UseComplementaryProjection` composes with `WavesToRestore` everywhere
-  // else, but the complement fallback only fires where a RESTORED wave was
-  // dropped, so with no restored waves it can never fire: `None` is the same
-  // flux with the projection on.
-  const std::array<double, 10> none_with_projection =
-      run_hllem(bc::HllemWaves::None, true);
-  for (size_t n = 0; n < 10; ++n) {
-    CAPTURE(n);
-    CHECK(gsl::at(none_with_projection, n) ==
-          local_approx(gsl::at(none_correction, n)));
-  }
-
   // DISCRIMINATION. A test that would also pass with the waves still switched
   // on is worthless, so check that every other wave set moves the flux by
   // orders of magnitude more than the envelope does. If `None` accidentally
@@ -1319,7 +1300,7 @@ void test_no_restored_waves_reduces_to_hll(
        {bc::HllemWaves::Contact, bc::HllemWaves::ContactAlfven,
         bc::HllemWaves::ContactSlow, bc::HllemWaves::All,
         bc::HllemWaves::AllWithFast}) {
-    const std::array<double, 10> restored = run_hllem(waves, false);
+    const std::array<double, 10> restored = run_hllem(waves);
     double deviation = 0.0;
     for (size_t n = 0; n < 10; ++n) {
       deviation = std::max(deviation, std::abs(gsl::at(restored, n) -
@@ -1391,40 +1372,6 @@ std::array<double, 10> hllem_correction(
   return flatten_correction(c_d, c_ye, c_tau, c_phi, c_s, c_b);
 }
 
-// MaxConditionNumber on one generic interface: at 1 every restored wave whose
-// l and r are not parallel is dropped (|l.r| <= |l| |r|), so All equals None;
-// with None (no guard) the result is the unguarded one.
-void test_max_condition_number(
-    const InterfaceState& state_int, const InterfaceState& state_ext,
-    const EquationsOfState::EquationOfState<true, 3>& equation_of_state,
-    const std::array<double, 3>& normal_direction) {
-  const auto run = [&](const bc::HllemWaves waves,
-                       const std::optional<double> max_condition_number) {
-    return hllem_correction(
-        bc::Hllem{waves, false, 1.0e-10, 1.0e-30, 1.0e-8, max_condition_number},
-        state_int, state_ext, equation_of_state, normal_direction);
-  };
-  const auto none = run(bc::HllemWaves::None, std::nullopt);
-  const auto all = run(bc::HllemWaves::All, std::nullopt);
-  const auto all_guard_one = run(bc::HllemWaves::All, 1.0);
-  const auto all_guard_huge = run(bc::HllemWaves::All, 1.0e100);
-  double scale = 0.0;
-  double restored = 0.0;
-  for (size_t n = 0; n < 10; ++n) {
-    scale = std::max(scale, std::abs(gsl::at(none, n)));
-    restored = std::max(restored, std::abs(gsl::at(all, n) - gsl::at(none, n)));
-  }
-  CAPTURE(scale);
-  CAPTURE(restored);
-  // the interface restores something, so the comparisons below discriminate
-  CHECK(restored > 1.0e-3 * scale);
-  for (size_t n = 0; n < 10; ++n) {
-    CAPTURE(n);
-    CHECK(gsl::at(all_guard_one, n) == gsl::at(none, n));
-    CHECK(gsl::at(all_guard_huge, n) == gsl::at(all, n));
-  }
-}
-
 // NumericEigensystem uses the numerical eigensystem of the same flux Jacobian
 // at the same averaged state. On a generic, well-conditioned interface the
 // eigenvalues are simple and its projectors r_k l_k / (l_k.r_k) are the
@@ -1435,8 +1382,8 @@ void test_numeric_eigensystem_matches_analytic(
     const EquationsOfState::EquationOfState<true, 3>& equation_of_state,
     const std::array<double, 3>& normal_direction) {
   const auto none = hllem_correction(
-      bc::Hllem{bc::HllemWaves::None, false, 1.0e-10, 1.0e-30, 1.0e-8},
-      state_int, state_ext, equation_of_state, normal_direction);
+      bc::Hllem{bc::HllemWaves::None, 1.0e-10, 1.0e-30, 1.0e-8}, state_int,
+      state_ext, equation_of_state, normal_direction);
   double scale = 0.0;
   for (size_t n = 0; n < 10; ++n) {
     scale = std::max(scale, std::abs(gsl::at(none, n)));
@@ -1444,15 +1391,14 @@ void test_numeric_eigensystem_matches_analytic(
   for (const auto waves :
        {bc::HllemWaves::All, bc::HllemWaves::ContactSlow,
         bc::HllemWaves::ContactAlfven, bc::HllemWaves::Contact}) {
-    for (const bool projection : {false, true}) {
+    {
       CAPTURE(waves);
-      CAPTURE(projection);
       const auto analytic = hllem_correction(
-          bc::Hllem{waves, projection, 1.0e-10, 1.0e-30, 1.0e-8, 1.0e3, false},
-          state_int, state_ext, equation_of_state, normal_direction);
+          bc::Hllem{waves, 1.0e-10, 1.0e-30, 1.0e-8, false}, state_int,
+          state_ext, equation_of_state, normal_direction);
       const auto numeric = hllem_correction(
-          bc::Hllem{waves, projection, 1.0e-10, 1.0e-30, 1.0e-8, 1.0e3, true},
-          state_int, state_ext, equation_of_state, normal_direction);
+          bc::Hllem{waves, 1.0e-10, 1.0e-30, 1.0e-8, true}, state_int,
+          state_ext, equation_of_state, normal_direction);
       double restored = 0.0;
       double difference = 0.0;
       for (size_t n = 0; n < 10; ++n) {
@@ -1489,11 +1435,11 @@ void test_complementary_projection_keeps_glm_on_hll(
                                     {{-0.05, 0.3, -0.2}}, adiabatic_index, 1);
   const std::array<double, 3> normal{{1.0, 0.0, 0.0}};
   const auto none = hllem_correction(
-      bc::Hllem{bc::HllemWaves::None, false, 1.0e-10, 1.0e-30, 1.0e-8},
-      state_int, state_ext, equation_of_state, normal);
-  const auto block = hllem_correction(
-      bc::Hllem{bc::HllemWaves::All, true, 1.0e-10, 1.0e-30, 1.0e-8}, state_int,
+      bc::Hllem{bc::HllemWaves::None, 1.0e-10, 1.0e-30, 1.0e-8}, state_int,
       state_ext, equation_of_state, normal);
+  const auto block =
+      hllem_correction(bc::Hllem{bc::HllemWaves::All, 1.0e-10, 1.0e-30, 1.0e-8},
+                       state_int, state_ext, equation_of_state, normal);
   double scale = 0.0;
   double restored = 0.0;
   for (size_t n = 0; n < 10; ++n) {
@@ -1512,133 +1458,20 @@ void test_complementary_projection_keeps_glm_on_hll(
   CHECK(block[7] == approx(none[7]));
 }
 
-// The condition guard on a cold gas, and the block that follows it. On the
-// strong-B_x Dai-Woodward tube (p/rho = 1e-4, B nearly along the normal,
-// Gamma = 5/3) the Euclidean condition numbers of the contact and slow waves
-// are (Gamma-1)/c_s^2 = 4e3 and half of it on EVERY face, set by the equation
-// of state (the entropy and acoustic eigenvectors differ only at O(c_s) in
-// conserved variables), with the wave speeds well apart, so the guard at 1e3
-// drops the contact and the slow pair and keeps the Alfven pair (condition
-// number 1.01, at the fan edge with coefficient ~0.01). Three facts:
-//  1. with the projection off, the guard removes nearly the whole
-//     anti-diffusion (what is left is the Alfven pair's few per cent);
-//  2. with the projection on, the dropped three are restored as one block
-//     carried by the smallest of their coefficients (0.97 here, against
-//     0.97-1.00 individually), and the Alfven pair keeps its own per-wave
-//     terms, so the result sits within a few per cent of the unguarded
-//     per-wave flux and differs from the guarded projection-off flux;
-//  3. the unguarded flux restores something (so 1. and 2. discriminate).
-// The block of before 2026-11-05 -- the complement of the fast/GLM waves
-// alone, carried by the contact's coefficient and REPLACING the per-wave
-// terms -- re-restored the Alfven pair with coefficient ~1 instead of ~0.01
-// and fails fact 2 by a wide margin; in evolution it blew the tube up.
-void test_cold_gas_block_restores_the_dropped_group() {
-  const double adiabatic_index = 5.0 / 3.0;
-  const auto equation_of_state =
-      EquationsOfState::IdealFluid<true>{adiabatic_index}.promote_to_3d_eos();
-  // the tube's two states (ZPL26's Dai-Woodward states at c = 1), at rest
-  const auto state_int = make_state_at_rest(
-      1.08, 9.5e-5,
-      {{0.5641895835477563, 0.010155412503859613, 0.005641895835477563}},
-      adiabatic_index, 1);
-  const auto state_ext = make_state_at_rest(
-      1.0, 1.0e-4,
-      {{0.5641895835477563, 0.011283791670955126, 0.005641895835477563}},
-      adiabatic_index, 1);
-  const std::array<double, 3> normal{{1.0, 0.0, 0.0}};
-  const auto run = [&](const bc::HllemWaves waves, const bool projection,
-                       const std::optional<double> max_condition_number) {
-    return hllem_correction(bc::Hllem{waves, projection, 1.0e-10, 1.0e-30,
-                                      1.0e-8, max_condition_number},
-                            state_int, state_ext, *equation_of_state, normal);
-  };
-  const auto none = run(bc::HllemWaves::None, false, std::nullopt);
-  const auto all = run(bc::HllemWaves::All, false, std::nullopt);
-  const auto guarded_off = run(bc::HllemWaves::All, false, 1.0e3);
-  const auto guarded_on = run(bc::HllemWaves::All, true, 1.0e3);
-  double scale = 0.0;
-  double restored = 0.0;
-  double left_without_projection = 0.0;
-  double block_error = 0.0;
-  double block_effect = 0.0;
-  for (size_t n = 0; n < 10; ++n) {
-    scale = std::max(scale, std::abs(gsl::at(none, n)));
-    restored = std::max(restored, std::abs(gsl::at(all, n) - gsl::at(none, n)));
-    left_without_projection =
-        std::max(left_without_projection,
-                 std::abs(gsl::at(guarded_off, n) - gsl::at(none, n)));
-    block_error = std::max(block_error,
-                           std::abs(gsl::at(guarded_on, n) - gsl::at(all, n)));
-    block_effect = std::max(block_effect, std::abs(gsl::at(guarded_on, n) -
-                                                   gsl::at(guarded_off, n)));
-  }
-  CAPTURE(scale);
-  CAPTURE(restored);
-  CAPTURE(left_without_projection);
-  CAPTURE(block_error);
-  CAPTURE(block_effect);
-  CHECK(restored > 1.0e-3 * scale);
-  CHECK(left_without_projection < 0.1 * restored);
-  CHECK(block_error < 0.05 * restored);
-  CHECK(block_effect > 0.5 * restored);
-}
-
-// The fan admissibility guard (2026-11-09). The flux fixes the average state
-// in each half of the HLL fan; HLLEM's are U_hll - w_int A and U_hll + w_ext A
-// (A the anti-diffusion over its coefficient), and the guard scales A, i.e.
-// the whole anti-diffusion, by the largest theta in [0, 1] that keeps both
-// physical (SPECTRE_HLLEM_FAN_GUARD=0 turns it off). Three facts:
-//  1. on a clean stationary contact the halves are the two sides' own states,
-//     so the guard does nothing, bitwise (a first version tested the EDGES of
-//     the linear fan profile instead, which overshoot both sides by design: it
-//     cut the anti-diffusion on this very 1:10 contact);
-//  2. on a face where it engages, the guarded correction is G_HLL - theta *
-//     antidiff for ONE theta in [0, 1) across all ten components: the guard
-//     scales the anti-diffusion, it does not reshape it;
-//  3. with the guard off the correction is the unguarded one, so 2. compares
-//     against the flux of the runs made before the guard.
-// The engaging face is the first of a fixed list of near-vacuum and
-// strong-blast pairs on which the guarded and unguarded corrections differ;
-// at least one must, or 2. tests nothing.
+// The fan admissibility guard (2026-11-09) is always on: it scales the
+// anti-diffusion by the largest theta in [0, 1] that keeps both half-fan
+// averages physical. Without a switch to turn it off its scaling cannot be
+// compared against the unguarded flux here (that check used the
+// SPECTRE_HLLEM_FAN_GUARD switch, removed 2026-11-12); what remains is that on
+// the hard faces it was built for -- near-vacuum faces from the MUB09 jet's
+// axis, strong blasts, a cold magnetized gas next to a near vacuum -- the
+// correction is finite.
 void test_fan_admissibility_guard() {
   const double adiabatic_index = 5.0 / 3.0;
   const auto equation_of_state =
       EquationsOfState::IdealFluid<true>{adiabatic_index}.promote_to_3d_eos();
   const std::array<double, 3> normal{{1.0, 0.0, 0.0}};
-  const bc::Hllem all{
-      bc::HllemWaves::All, true, 1.0e-10, 1.0e-16, 1.0e-8, 1.0e3};
-  const bc::Hllem none{
-      bc::HllemWaves::None, true, 1.0e-10, 1.0e-16, 1.0e-8, 1.0e3};
-  const auto correction = [&equation_of_state, &normal](
-                              const bool guard_on, const bc::Hllem& solver,
-                              const InterfaceState& state_int,
-                              const InterfaceState& state_ext) {
-    if (guard_on) {
-      unsetenv("SPECTRE_HLLEM_FAN_GUARD");
-    } else {
-      setenv("SPECTRE_HLLEM_FAN_GUARD", "0", 1);
-    }
-    const auto result = hllem_correction(solver, state_int, state_ext,
-                                         *equation_of_state, normal);
-    unsetenv("SPECTRE_HLLEM_FAN_GUARD");
-    return result;
-  };
-
-  {
-    INFO("1. a stationary contact: the guard does nothing");
-    const std::array<double, 3> magnetic_field{{0.5, 0.3, 0.2}};
-    const auto state_int =
-        make_state_at_rest(1.0, 1.0, magnetic_field, adiabatic_index, 1);
-    const auto state_ext =
-        make_state_at_rest(10.0, 1.0, magnetic_field, adiabatic_index, 1);
-    const auto guarded = correction(true, all, state_int, state_ext);
-    const auto unguarded = correction(false, all, state_int, state_ext);
-    for (size_t n = 0; n < 10; ++n) {
-      CAPTURE(n);
-      CHECK(gsl::at(guarded, n) == gsl::at(unguarded, n));
-    }
-  }
-
+  const bc::Hllem all{bc::HllemWaves::All, 1.0e-10, 1.0e-16, 1.0e-8};
   // Near-vacuum faces from the MUB09 jet's axis (a cell at the density floor
   // beside a beam cell), in both orientations and with the field along and
   // across the normal; then strong blasts and a cold, strongly magnetized
@@ -1673,48 +1506,16 @@ void test_fan_admissibility_guard() {
       make_state(1.0e-12, 1.0e-16, {{0.0, 0.0, 0.0}}, {{0.5, 1.2, 0.3}},
                  adiabatic_index, 1));
 
-  bool engaged_somewhere = false;
-  for (size_t c = 0; c < candidates.size() and not engaged_somewhere; ++c) {
+  for (size_t c = 0; c < candidates.size(); ++c) {
+    CAPTURE(c);
     const auto& [state_int, state_ext] = candidates[c];
-    const auto guarded = correction(true, all, state_int, state_ext);
-    const auto unguarded = correction(false, all, state_int, state_ext);
-    const auto hll = correction(true, none, state_int, state_ext);
-    double change = 0.0;
-    double largest_antidiffusion = 0.0;
-    size_t largest_component = 0;
-    for (size_t n = 0; n < 10; ++n) {
-      change = std::max(change,
-                        std::abs(gsl::at(guarded, n) - gsl::at(unguarded, n)));
-      if (std::abs(gsl::at(hll, n) - gsl::at(unguarded, n)) >
-          largest_antidiffusion) {
-        largest_antidiffusion =
-            std::abs(gsl::at(hll, n) - gsl::at(unguarded, n));
-        largest_component = n;
-      }
-    }
-    if (change == 0.0) {
-      continue;
-    }
-    engaged_somewhere = true;
-    INFO("2. the guard engages on candidate " << c << ": it scales");
-    const double theta = (gsl::at(hll, largest_component) -
-                          gsl::at(guarded, largest_component)) /
-                         (gsl::at(hll, largest_component) -
-                          gsl::at(unguarded, largest_component));
-    CAPTURE(theta);
-    CAPTURE(largest_antidiffusion);
-    CHECK(theta >= 0.0);
-    CHECK(theta < 1.0);
-    Approx approx =
-        Approx::custom().epsilon(1.0e-12).scale(largest_antidiffusion);
+    const auto result =
+        hllem_correction(all, state_int, state_ext, *equation_of_state, normal);
     for (size_t n = 0; n < 10; ++n) {
       CAPTURE(n);
-      CHECK(std::isfinite(gsl::at(guarded, n)));
-      CHECK(gsl::at(hll, n) - gsl::at(guarded, n) ==
-            approx(theta * (gsl::at(hll, n) - gsl::at(unguarded, n))));
+      CHECK(std::isfinite(gsl::at(result, n)));
     }
   }
-  CHECK(engaged_somewhere);
 }
 
 // `Hllem`'s HLL part is `Hll`'s flux on every face, so with no restored waves
@@ -1802,11 +1603,9 @@ void test_curved_face_is_hll() {
     Approx approx = Approx::custom().epsilon(1.0e-14).scale(scale);
 
     for (const auto waves : {bc::HllemWaves::None}) {
-      for (const bool projection : {false, true}) {
+      {
         CAPTURE(waves);
-        CAPTURE(projection);
-        const bc::Hllem solver{waves,   projection, 1.0e-10,
-                               1.0e-30, 1.0e-8,     1.0e3};
+        const bc::Hllem solver{waves, 1.0e-10, 1.0e-30, 1.0e-8};
         const auto hllem_int = package_interface_state(
             solver, state_int, normal_covector_int, normal_vector_int,
             background.lapse, background.shift, *equation_of_state,
@@ -1944,7 +1743,7 @@ void test_curved_stationary_contact_is_exact() {
        {bc::HllemWaves::Contact, bc::HllemWaves::ContactSlow,
         bc::HllemWaves::ContactAlfven, bc::HllemWaves::All}) {
     CAPTURE(waves);
-    const bc::Hllem solver{waves, false, 1.0e-10, 1.0e-30, 1.0e-8};
+    const bc::Hllem solver{waves, 1.0e-10, 1.0e-30, 1.0e-8};
     const auto interior = package_interface_state(
         solver, state_int, normal_covector_int, normal_vector_int, lapse, shift,
         *equation_of_state, spatial_metric);
@@ -2028,7 +1827,7 @@ SPECTRE_TEST_CASE("Unit.GrMhd.ValenciaDivClean.BoundaryCorrections.Hllem",
         bc::HllemWaves::ContactAlfven, bc::HllemWaves::All,
         bc::HllemWaves::None, bc::HllemWaves::Slow, bc::HllemWaves::Alfven}) {
     TestHelpers::evolution::dg::test_boundary_correction_conservation<system>(
-        make_not_null(&gen), bc::Hllem{waves, true, 1.0e-10, 1.0e-30, 1.0e-8},
+        make_not_null(&gen), bc::Hllem{waves, 1.0e-10, 1.0e-30, 1.0e-8},
         Mesh<2>{5, Spectral::Basis::Legendre, Spectral::Quadrature::Gauss},
         volume_data, ranges, helpers::ZeroOnSmoothSolution::Yes, 1.0e-12, true);
   }
@@ -2038,11 +1837,9 @@ SPECTRE_TEST_CASE("Unit.GrMhd.ValenciaDivClean.BoundaryCorrections.Hllem",
                                          bc::Hllem>(
           "Hllem:\n"
           "  WavesToRestore: ContactSlow\n"
-          "  UseComplementaryProjection: true\n"
           "  DegeneracyTolerance: 1.0e-4\n"
           "  MagneticFieldMagnitudeForHydro: 1.0e-30\n"
           "  LightSpeedDensityCutoff: 1.0e-8\n"
-          "  MaxConditionNumber: None\n"
           "  NumericEigensystem: false\n");
   TestHelpers::evolution::dg::test_boundary_correction_conservation<system>(
       make_not_null(&gen), dynamic_cast<const bc::Hllem&>(*hllem),
@@ -2056,16 +1853,14 @@ SPECTRE_TEST_CASE("Unit.GrMhd.ValenciaDivClean.BoundaryCorrections.Hllem",
                                          bc::Hllem>(
           "Hllem:\n"
           "  WavesToRestore: None\n"
-          "  UseComplementaryProjection: false\n"
           "  DegeneracyTolerance: 1.0e-4\n"
           "  MagneticFieldMagnitudeForHydro: 1.0e-30\n"
           "  LightSpeedDensityCutoff: 1.0e-8\n"
-          "  MaxConditionNumber: None\n"
           "  NumericEigensystem: false\n");
   CHECK_FALSE(dynamic_cast<const bc::Hllem&>(*hllem_none) !=
-              bc::Hllem{bc::HllemWaves::None, false, 1.0e-4, 1.0e-30, 1.0e-8});
-  CHECK(bc::Hllem{bc::HllemWaves::None, false, 1.0e-10, 1.0e-30, 1.0e-8} !=
-        bc::Hllem{bc::HllemWaves::Contact, false, 1.0e-10, 1.0e-30, 1.0e-8});
+              bc::Hllem{bc::HllemWaves::None, 1.0e-4, 1.0e-30, 1.0e-8});
+  CHECK(bc::Hllem{bc::HllemWaves::None, 1.0e-10, 1.0e-30, 1.0e-8} !=
+        bc::Hllem{bc::HllemWaves::Contact, 1.0e-10, 1.0e-30, 1.0e-8});
 
   // `Slow` and `Alfven` are reachable from an input file too, and are distinct
   // option values -- from each other and from every set that contains them.
@@ -2074,41 +1869,36 @@ SPECTRE_TEST_CASE("Unit.GrMhd.ValenciaDivClean.BoundaryCorrections.Hllem",
                                          bc::Hllem>(
           "Hllem:\n"
           "  WavesToRestore: Slow\n"
-          "  UseComplementaryProjection: false\n"
           "  DegeneracyTolerance: 1.0e-4\n"
           "  MagneticFieldMagnitudeForHydro: 1.0e-30\n"
           "  LightSpeedDensityCutoff: 1.0e-8\n"
-          "  MaxConditionNumber: None\n"
           "  NumericEigensystem: false\n");
   CHECK_FALSE(dynamic_cast<const bc::Hllem&>(*hllem_slow) !=
-              bc::Hllem{bc::HllemWaves::Slow, false, 1.0e-4, 1.0e-30, 1.0e-8});
+              bc::Hllem{bc::HllemWaves::Slow, 1.0e-4, 1.0e-30, 1.0e-8});
   const auto hllem_alfven =
       TestHelpers::test_factory_creation<evolution::BoundaryCorrection,
                                          bc::Hllem>(
           "Hllem:\n"
           "  WavesToRestore: Alfven\n"
-          "  UseComplementaryProjection: false\n"
           "  DegeneracyTolerance: 1.0e-4\n"
           "  MagneticFieldMagnitudeForHydro: 1.0e-30\n"
           "  LightSpeedDensityCutoff: 1.0e-8\n"
-          "  MaxConditionNumber: None\n"
           "  NumericEigensystem: false\n");
-  CHECK_FALSE(
-      dynamic_cast<const bc::Hllem&>(*hllem_alfven) !=
-      bc::Hllem{bc::HllemWaves::Alfven, false, 1.0e-4, 1.0e-30, 1.0e-8});
+  CHECK_FALSE(dynamic_cast<const bc::Hllem&>(*hllem_alfven) !=
+              bc::Hllem{bc::HllemWaves::Alfven, 1.0e-4, 1.0e-30, 1.0e-8});
   for (const auto other :
        {bc::HllemWaves::None, bc::HllemWaves::Contact,
         bc::HllemWaves::ContactSlow, bc::HllemWaves::ContactAlfven,
         bc::HllemWaves::All, bc::HllemWaves::Alfven}) {
-    CHECK(bc::Hllem{bc::HllemWaves::Slow, false, 1.0e-10, 1.0e-30, 1.0e-8} !=
-          bc::Hllem{other, false, 1.0e-10, 1.0e-30, 1.0e-8});
+    CHECK(bc::Hllem{bc::HllemWaves::Slow, 1.0e-10, 1.0e-30, 1.0e-8} !=
+          bc::Hllem{other, 1.0e-10, 1.0e-30, 1.0e-8});
   }
   for (const auto other :
        {bc::HllemWaves::None, bc::HllemWaves::Contact,
         bc::HllemWaves::ContactSlow, bc::HllemWaves::ContactAlfven,
         bc::HllemWaves::All, bc::HllemWaves::Slow}) {
-    CHECK(bc::Hllem{bc::HllemWaves::Alfven, false, 1.0e-10, 1.0e-30, 1.0e-8} !=
-          bc::Hllem{other, false, 1.0e-10, 1.0e-30, 1.0e-8});
+    CHECK(bc::Hllem{bc::HllemWaves::Alfven, 1.0e-10, 1.0e-30, 1.0e-8} !=
+          bc::Hllem{other, 1.0e-10, 1.0e-30, 1.0e-8});
   }
 
   // What `Slow` and `Alfven` actually restore, asserted by the additivity of
@@ -2133,12 +1923,6 @@ SPECTRE_TEST_CASE("Unit.GrMhd.ValenciaDivClean.BoundaryCorrections.Hllem",
         make_state(4.0, 0.2, {{0.0, -0.1, 0.25}}, {{0.0, 0.3, -0.2}},
                    pair_adiabatic_index, 1),
         *pair_eos, {{1.0, 0.0, 0.0}}, "purely tangential field, B_n = 0", true);
-    test_max_condition_number(
-        make_state(1.0, 1.0, {{0.2, -0.3, 0.1}}, {{0.5, 0.3, 0.2}},
-                   pair_adiabatic_index, 1),
-        make_state(4.0, 0.2, {{-0.1, 0.25, -0.4}}, {{0.3, -0.2, 0.4}},
-                   pair_adiabatic_index, 1),
-        *pair_eos, {{1.0, 0.0, 0.0}});
     test_numeric_eigensystem_matches_analytic(
         make_state(1.0, 1.0, {{0.2, -0.3, 0.1}}, {{0.5, 0.3, 0.2}},
                    pair_adiabatic_index, 1),
@@ -2152,59 +1936,39 @@ SPECTRE_TEST_CASE("Unit.GrMhd.ValenciaDivClean.BoundaryCorrections.Hllem",
                                            bc::Hllem>(
             "Hllem:\n"
             "  WavesToRestore: All\n"
-            "  UseComplementaryProjection: false\n"
             "  DegeneracyTolerance: 1.0e-10\n"
             "  MagneticFieldMagnitudeForHydro: 1.0e-30\n"
             "  LightSpeedDensityCutoff: 1.0e-8\n"
-            "  MaxConditionNumber: 1.0e3\n"
             "  NumericEigensystem: false\n");
-    CHECK_FALSE(
-        dynamic_cast<const bc::Hllem&>(*guarded_from_yaml) !=
-        bc::Hllem{bc::HllemWaves::All, false, 1.0e-10, 1.0e-30, 1.0e-8, 1.0e3});
-    CHECK(bc::Hllem{bc::HllemWaves::All, false, 1.0e-10, 1.0e-30, 1.0e-8,
-                    1.0e3} !=
-          bc::Hllem{bc::HllemWaves::All, false, 1.0e-10, 1.0e-30, 1.0e-8});
-    CHECK_THROWS_WITH((TestHelpers::test_creation<bc::Hllem>(
-                          "WavesToRestore: All\n"
-                          "UseComplementaryProjection: false\n"
-                          "DegeneracyTolerance: 1.0e-10\n"
-                          "MagneticFieldMagnitudeForHydro: 1.0e-30\n"
-                          "LightSpeedDensityCutoff: 1.0e-8\n"
-                          "MaxConditionNumber: 0.5\n"
-                          "NumericEigensystem: false\n")),
-                      Catch::Matchers::ContainsSubstring(
-                          "MaxConditionNumber must be at least 1"));
+    CHECK_FALSE(dynamic_cast<const bc::Hllem&>(*guarded_from_yaml) !=
+                bc::Hllem{bc::HllemWaves::All, 1.0e-10, 1.0e-30, 1.0e-8});
   }
 
-  CHECK(bc::Hllem{bc::HllemWaves::All, true, 1.0e-10, 1.0e-30, 1.0e-8,
-                  std::nullopt, true} !=
-        bc::Hllem{bc::HllemWaves::All, true, 1.0e-10, 1.0e-30, 1.0e-8});
-  CHECK_FALSE(bc::Hllem{bc::HllemWaves::All, true, 1.0e-10, 1.0e-30, 1.0e-8} !=
-              bc::Hllem{bc::HllemWaves::All, true, 1.0e-10, 1.0e-30, 1.0e-8});
-  CHECK(bc::Hllem{bc::HllemWaves::All, true, 1.0e-10, 1.0e-30, 1.0e-8} !=
-        bc::Hllem{bc::HllemWaves::ContactSlow, true, 1.0e-10, 1.0e-30, 1.0e-8});
-  CHECK(bc::Hllem{bc::HllemWaves::All, true, 1.0e-10, 1.0e-30, 1.0e-8} !=
-        bc::Hllem{bc::HllemWaves::All, true, 1.0e-9, 1.0e-30, 1.0e-8});
-  CHECK(bc::Hllem{bc::HllemWaves::All, true, 1.0e-10, 1.0e-30, 1.0e-8} !=
-        bc::Hllem{bc::HllemWaves::All, false, 1.0e-10, 1.0e-30, 1.0e-8});
+  CHECK(bc::Hllem{bc::HllemWaves::All, 1.0e-10, 1.0e-30, 1.0e-8, true} !=
+        bc::Hllem{bc::HllemWaves::All, 1.0e-10, 1.0e-30, 1.0e-8});
+  CHECK_FALSE(bc::Hllem{bc::HllemWaves::All, 1.0e-10, 1.0e-30, 1.0e-8} !=
+              bc::Hllem{bc::HllemWaves::All, 1.0e-10, 1.0e-30, 1.0e-8});
+  CHECK(bc::Hllem{bc::HllemWaves::All, 1.0e-10, 1.0e-30, 1.0e-8} !=
+        bc::Hllem{bc::HllemWaves::ContactSlow, 1.0e-10, 1.0e-30, 1.0e-8});
+  CHECK(bc::Hllem{bc::HllemWaves::All, 1.0e-10, 1.0e-30, 1.0e-8} !=
+        bc::Hllem{bc::HllemWaves::All, 1.0e-9, 1.0e-30, 1.0e-8});
   // per-wave (non-CPM) path is also conservative
   TestHelpers::evolution::dg::test_boundary_correction_conservation<system>(
       make_not_null(&gen),
-      bc::Hllem{bc::HllemWaves::All, false, 1.0e-3, 1.0e-30, 1.0e-8},
+      bc::Hllem{bc::HllemWaves::All, 1.0e-3, 1.0e-30, 1.0e-8},
       Mesh<2>{5, Spectral::Basis::Legendre, Spectral::Quadrature::Gauss},
       volume_data, ranges, helpers::ZeroOnSmoothSolution::Yes, 1.0e-12, true);
   // ... and so is the conditioning guard
   TestHelpers::evolution::dg::test_boundary_correction_conservation<system>(
       make_not_null(&gen),
-      bc::Hllem{bc::HllemWaves::All, false, 1.0e-10, 1.0e-30, 1.0e-8, 1.0e3},
+      bc::Hllem{bc::HllemWaves::All, 1.0e-10, 1.0e-30, 1.0e-8},
       Mesh<2>{5, Spectral::Basis::Legendre, Spectral::Quadrature::Gauss},
       volume_data, ranges, helpers::ZeroOnSmoothSolution::Yes, 1.0e-12, true);
 
   // ... and so is the numerical eigensystem, on random curved states
   TestHelpers::evolution::dg::test_boundary_correction_conservation<system>(
       make_not_null(&gen),
-      bc::Hllem{bc::HllemWaves::All, false, 1.0e-4, 1.0e-30, 1.0e-8, 1.0e3,
-                true},
+      bc::Hllem{bc::HllemWaves::All, 1.0e-4, 1.0e-30, 1.0e-8, true},
       Mesh<2>{5, Spectral::Basis::Legendre, Spectral::Quadrature::Gauss},
       volume_data, ranges, helpers::ZeroOnSmoothSolution::Yes, 1.0e-12, true);
 
@@ -2245,7 +2009,6 @@ SPECTRE_TEST_CASE("Unit.GrMhd.ValenciaDivClean.BoundaryCorrections.Hllem",
   }
 
   test_fast_speeds_are_packaged_per_side();
-  test_cold_gas_block_restores_the_dropped_group();
   report_when_denominator_floors_bind();
   test_vanishing_tangential_field_stays_finite();
   test_strong_blast_states_stay_finite();
