@@ -3682,6 +3682,32 @@ void diagnose_hllem_eigensystem() {
     run("rotor_sigma10", f, 1.0, 0.1, {{0.0, 0.5, 0.0}},
         field(b_for_sigma(1.0, 0.1, 10.0), g));
   }
+  // The ambient states where the real faces of our runs break the analytic
+  // slow eigenvectors (docs/hllem: "Real face states"), at rest, with B_n/|B|
+  // swept to both degenerate limits: B_n -> 0 (Type I, slow = contact) and
+  // B_t -> 0 with c_s > v_A (slow = Alfven).
+  //   jet ambient: rho = 10, p = 0.01, |B| = 0.1 (c_s^2/v_A^2 = 1.67);
+  //   rotor ambient: rho = 1, p = 0.1, |B| = 3.1623 (sigma = 10).
+  for (const double f : fractions) {
+    const double g = std::sqrt(1.0 - square(f));
+    run("jet_ambient_typeI", f, 10.0, 0.01, {{0.0, 0.0, 0.0}}, field(0.1, f));
+    run("jet_ambient_bn_to_1", f, 10.0, 0.01, {{0.0, 0.0, 0.0}}, field(0.1, g));
+    run("rotor_ambient_typeI", f, 1.0, 0.1, {{0.0, 0.0, 0.0}},
+        field(3.1623, f));
+  }
+  // The worst real faces, rotated so that their normal is x.
+  run("real_jet_typeI_worst", 0.0, 10.0, 0.0099999999994179398,
+      {{0.0, 0.0, 0.0}},
+      {{2.4885369940729917e-12, 0.10000000000873083, -5.0690178076243303e-45}});
+  run("real_jet_typeII_worst", 0.0, 10.0, 0.0099999999999999985,
+      {{0.0, 0.0, 0.0}},
+      {{0.10000000000000002, -1.9364527591191512e-18,
+        -2.3148897706593612e-50}});
+  run("real_rotor_worst", 0.0, 1.0, 0.10000000000000024, {{0.0, 0.0, 0.0}},
+      {{-3.1683378918716425e-27, 3.1623000000000001, 2.5832537038430374e-50}});
+  run("real_khi_worst", 0.0, 0.043098203837871552, 0.10864150151610374,
+      {{0.62559720873832703, -0.12336109206080437, 0.0}},
+      {{2.7145402782480232e-05, 3.4407037219352787e-06, 0.0}});
   // Cold gas, oblique field.
   for (int k = 0; k <= 8; ++k) {
     const double p = std::pow(10.0, -k);
@@ -3732,6 +3758,12 @@ void diagnose_hllem_face_states() {
   std::array<size_t, 9> dropped_but_fine{};  // gap or D fires, analytic fine
   std::array<size_t, 9> numeric_bad{};
   std::ofstream failures("hllem_face_failures_" + label + ".tsv");
+  // every (face, wave) whose analytic eigenvector is inaccurate, with its
+  // regime
+  std::ofstream broken("hllem_face_broken_" + label + ".tsv");
+  broken << std::setprecision(17)
+         << "dir\trho\tp\tvx\tvy\tvz\tbx\tby\tbz\twave\tres\tkappa\tgap\t"
+            "gap_to_contact\tbn_frac\tcs2_over_va2\tnum_res\n";
   failures << std::setprecision(17)
            << "dir\trho\tp\tvx\tvy\tvz\tbx\tby\tbz\tnum_error\n";
 
@@ -3826,6 +3858,27 @@ void diagnose_hllem_face_states() {
           d, std::sqrt(nl * nr) / std::abs(d),
           std::sqrt(res) / (a_norm * std::max(std::sqrt(nr), 1.0e-300))};
     };
+    double b_squared = 0.0;
+    for (size_t i = 0; i < 3; ++i) {
+      b_squared += square(gsl::at(q, 5 + i));
+    }
+    const double bn_frac =
+        b_squared > 0.0 ? std::abs(gsl::at(q, 5 + dir)) / std::sqrt(b_squared)
+                        : 0.0;
+    // fluid-frame b^2 and the ratio c_s^2 / v_A^2 (regime label only)
+    double b_dot_v = 0.0;
+    for (size_t i = 0; i < 3; ++i) {
+      b_dot_v += gsl::at(q, 5 + i) * gsl::at(q, 2 + i);
+    }
+    const double w = get(lorentz)[0];
+    const double b2_fluid = b_squared / square(w) + square(b_dot_v);
+    const double rho_h = q[0] * get(h)[0];
+    const double va2 = b2_fluid / (rho_h + b2_fluid);
+    const double cs2 =
+        (get(eos.chi_from_density_and_energy(rho, eps))[0] +
+         get(eos.kappa_times_p_over_rho_squared_from_density_and_energy(
+             rho, eps))[0]) /
+        get(h)[0];
     for (size_t k = 2; k <= 6; ++k) {
       double gap = std::numeric_limits<double>::infinity();
       for (size_t j = 0; j < 9; ++j) {
@@ -3843,9 +3896,21 @@ void diagnose_hllem_face_states() {
       gsl::at(analytic_bad, k) += bad ? 1 : 0;
       gsl::at(dropped_but_fine, k) +=
           ((gap_drop or d_drop) and not bad and a[1] <= 1.0e3) ? 1 : 0;
+      double num_res = std::numeric_limits<double>::quiet_NaN();
       if (num_ok) {
         const auto nm = stats(num_speeds, num_modes, num_projectors, k);
+        num_res = nm[2];
         gsl::at(numeric_bad, k) += (not(nm[2] <= 1.0e-6)) ? 1 : 0;
+      }
+      if (bad) {
+        broken << dir;
+        for (const double x : q) {
+          broken << '\t' << x;
+        }
+        broken << '\t' << k << '\t' << a[2] << '\t' << a[1] << '\t' << gap
+               << '\t' << std::abs(speeds.get(k)[0] - speeds.get(4)[0]) << '\t'
+               << bn_frac << '\t' << cs2 / std::max(va2, 1.0e-300) << '\t'
+               << num_res << '\n';
       }
     }
   }
