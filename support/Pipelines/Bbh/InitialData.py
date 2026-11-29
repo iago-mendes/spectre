@@ -71,6 +71,8 @@ def id_parameters(
     polynomial_order: int,
     negative_expansion_bc: bool,
     target_params: Dict[TargetParams, Union[float, Sequence[float]]],
+    conformal_spin_a: Optional[Sequence[float]] = None,
+    conformal_spin_b: Optional[Sequence[float]] = None,
 ):
     """Determine initial data parameters from options.
 
@@ -91,6 +93,9 @@ def id_parameters(
       negative_expansion_bc: Place the excision boundaries inside of the
         apparent horizons.
       target_params: Target parameters for the initial data control loop.
+      conformal_spin_a: Spin of the larger black hole's Kerr background, which
+        also sets its excision radius. Defaults to the target spin.
+      conformal_spin_b: Same for the smaller black hole.
     """
     for required_target in [
         "MassA",
@@ -111,11 +116,19 @@ def id_parameters(
     x_B = x_A - separation
 
     # Spins
-    chi_A = np.asarray(target_params["DimensionlessSpinA"])
+    chi_A = np.asarray(
+        target_params["DimensionlessSpinA"]
+        if conformal_spin_a is None
+        else conformal_spin_a
+    )
     r_plus_A = conformal_mass_a * (1.0 + np.sqrt(1 - np.dot(chi_A, chi_A)))
     Omega_A = list(horizon_rotation_a)
     Omega_A[2] += orbital_angular_velocity
-    chi_B = np.asarray(target_params["DimensionlessSpinB"])
+    chi_B = np.asarray(
+        target_params["DimensionlessSpinB"]
+        if conformal_spin_b is None
+        else conformal_spin_b
+    )
     r_plus_B = conformal_mass_b * (1.0 + np.sqrt(1 - np.dot(chi_B, chi_B)))
     Omega_B = list(horizon_rotation_b)
     Omega_B[2] += orbital_angular_velocity
@@ -253,6 +266,8 @@ def generate_id(
     conformal_mass_b: Optional[float] = None,
     horizon_rotation_a: Optional[Sequence[float]] = None,
     horizon_rotation_b: Optional[Sequence[float]] = None,
+    conformal_spin_a: Optional[Sequence[float]] = None,
+    conformal_spin_b: Optional[Sequence[float]] = None,
     center_of_mass_offset: Sequence[float] = [0.0, 0.0, 0.0],
     linear_velocity: Sequence[float] = [0.0, 0.0, 0.0],
     # Resolution
@@ -304,7 +319,9 @@ def generate_id(
     initial data solves. See 'support.Pipelines.Bbh.ControlId' for details. If
     unspecified, initial guesses for the conformal masses and horizon rotations
     are computed from fits to the converged values over a range of mass ratios
-    and spins.
+    and spins. The spins of the Kerr backgrounds, 'conformal_spin_a' and
+    'conformal_spin_b', default to the target spins; the control loop keeps
+    them fixed.
 
     ## Eccentricity control
 
@@ -542,6 +559,8 @@ def generate_id(
         polynomial_order=polynomial_order,
         negative_expansion_bc=negative_expansion_bc,
         target_params=target_params,
+        conformal_spin_a=conformal_spin_a,
+        conformal_spin_b=conformal_spin_b,
     )
     logger.debug(f"Initial data parameters: {pretty_repr(id_params)}")
 

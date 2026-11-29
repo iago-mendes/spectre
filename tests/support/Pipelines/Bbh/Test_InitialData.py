@@ -6,6 +6,7 @@ import shutil
 import unittest
 from pathlib import Path
 
+import numpy as np
 import numpy.testing as npt
 import yaml
 from click.testing import CliRunner
@@ -99,6 +100,62 @@ class TestInitialData(unittest.TestCase):
             + params["ConformalMassLeft"] * (params["XLeft"] - 0.1),
             0.0,
         )
+
+    def test_conformal_spins(self):
+        # The Kerr backgrounds take the target spins unless given, and a given
+        # background spin changes only the background and its excision
+        options = dict(
+            conformal_mass_a=0.6,
+            conformal_mass_b=0.4,
+            horizon_rotation_a=[-0.04, -0.08, -0.1],
+            horizon_rotation_b=[-0.3, -0.4, -0.4],
+            center_of_mass_offset=[0.1, 0.2, 0.3],
+            linear_velocity=[0.1, 0.2, 0.3],
+            separation=20.0,
+            orbital_angular_velocity=0.01,
+            radial_expansion_velocity=-1.0e-5,
+            refinement_level=1,
+            polynomial_order=5,
+            negative_expansion_bc=True,
+            target_params={
+                "MassA": 0.6,
+                "MassB": 0.4,
+                "DimensionlessSpinA": [0.0, 0.0, 0.999],
+                "DimensionlessSpinB": [0.4, 0.5, 0.6],
+            },
+        )
+        default = id_parameters(**options)
+        self.assertEqual(
+            id_parameters(
+                **options,
+                conformal_spin_a=[0.0, 0.0, 0.999],
+                conformal_spin_b=[0.4, 0.5, 0.6],
+            ),
+            default,
+        )
+        background = id_parameters(
+            **options, conformal_spin_a=[0.0, 0.0, 0.995]
+        )
+        self.assertEqual(
+            [background[f"ConformalSpinRight_{xyz}"] for xyz in "xyz"],
+            [0.0, 0.0, 0.995],
+        )
+        # r_+ = Mbar (1 + sqrt(1 - chi^2)), excised at 0.97 r_+ for high spins
+        self.assertAlmostEqual(
+            background["ExcisionRadiusRight"],
+            0.97 * 0.6 * (1.0 + np.sqrt(1.0 - 0.995**2)),
+        )
+        self.assertNotAlmostEqual(
+            background["ExcisionRadiusRight"], default["ExcisionRadiusRight"]
+        )
+        # Nothing else of object B changes
+        for key in default:
+            if key.startswith("ConformalSpinLeft") or key in [
+                "ExcisionRadiusLeft",
+                "ConformalMassLeft",
+                "XLeft",
+            ]:
+                self.assertEqual(background[key], default[key], key)
 
     def test_small_separation(self):
         mass_ratio = 1.0e4

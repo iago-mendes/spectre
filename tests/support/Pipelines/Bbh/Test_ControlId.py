@@ -819,6 +819,9 @@ def mock_control_generate_id(
     mock_control_generate_id.calls.append(
         dict(run_dir=run_dir, glob=initial_guess_file_glob, **free_data)
     )
+    mock_control_generate_id.conformal_spins.append(
+        kwargs.get("conformal_spin_a")
+    )
     failure = None
     if initial_guess_file_glob is not None and (
         mock_control_generate_id.seeded_failures
@@ -847,6 +850,10 @@ def mock_control_generate_id(
         raise UnconvergedSolveError(
             f"The elliptic solve in '{run_dir}' did not converge."
         )
+
+
+# The background spin of object A in each call (reset by the tests that read it)
+mock_control_generate_id.conformal_spins = []
 
 
 def mock_control_measured_params(run_dir, control_params):
@@ -879,6 +886,7 @@ class TestNumericInitialGuessInControl(unittest.TestCase):
         with open(self.input_file, "w") as open_input_file:
             yaml.safe_dump_all(seeding_input_file(), open_input_file)
         mock_control_generate_id.calls = []
+        mock_control_generate_id.conformal_spins = []
         mock_control_generate_id.seeded_failures = []
         mock_control_generate_id.unconverged_background = []
 
@@ -932,6 +940,73 @@ class TestNumericInitialGuessInControl(unittest.TestCase):
                             self.assertEqual(
                                 call[free_data_key], INITIAL_CONFORMAL_MASS
                             )
+
+    def test_conformal_spins(self):
+        # The spin of each Kerr background comes from the input file and stays
+        # fixed over the solves, and the Kerr relations of the initial Jacobian
+        # and of the scales use it. A background spin equal to the target (the
+        # default) gives the Jacobian of the target spin, as before the option.
+        target_spin = 0.5
+        rotation_z = -0.2
+        for background_spin in [target_spin, 0.7]:
+            with self.subTest(background_spin=background_spin):
+                self.tearDown()
+                self.setUp()
+                metadata, body = seeding_input_file()
+                metadata["TargetParams"]["DimensionlessSpinA"] = [
+                    0.0,
+                    0.0,
+                    target_spin,
+                ]
+                binary = body["Background"]["Binary"]
+                binary["ObjectRight"]["KerrSchild"]["Spin"] = [
+                    0.0,
+                    0.0,
+                    background_spin,
+                ]
+                body["DomainCreator"]["BinaryCompactObject"]["ObjectA"] = {
+                    "Interior": {
+                        "ExciseWithBoundaryCondition": {
+                            "ApparentHorizon": {
+                                "Rotation": [
+                                    0.0,
+                                    0.0,
+                                    rotation_z + binary["AngularVelocity"],
+                                ]
+                            }
+                        }
+                    }
+                }
+                with open(self.input_file, "w") as open_input_file:
+                    yaml.safe_dump_all([metadata, body], open_input_file)
+                self.run_control(max_iterations=1)
+                spins = mock_control_generate_id.conformal_spins
+                self.assertTrue(spins)
+                for spin in spins:
+                    self.assertEqual(list(spin), [0.0, 0.0, background_spin])
+                # Free data and residuals: Mbar_A, Mbar_B, Omega_A, Omega_B
+                scales = _read_dat(
+                    self.id_dir / "ControlParams.h5", "ControlScales"
+                )[0]
+                u_scale, f_scale = scales[:8], scales[8:]
+                J = (
+                    _read_dat(self.id_dir / "ControlParams.h5", "Jacobian")[
+                        0
+                    ].reshape(8, 8)
+                    * f_scale[:, np.newaxis]
+                    / u_scale[np.newaxis, :]
+                )
+                spin_term = 1.0 + np.sqrt(1.0 - background_spin**2)
+                # chi = -2 rbar Omega with rbar = Mbar (1 + sqrt(1 - chi^2))
+                self.assertAlmostEqual(
+                    J[4, 4], -2.0 * INITIAL_CONFORMAL_MASS * spin_term
+                )
+                self.assertAlmostEqual(J[4, 0], -2.0 * rotation_z * spin_term)
+                npt.assert_allclose(
+                    u_scale[2:5],
+                    1.0 / (2.0 * INITIAL_CONFORMAL_MASS * spin_term),
+                    rtol=1e-14,
+                )
 
     def test_excision_move(self):
         params = lambda x_right, y, radius_right, radius_left: {

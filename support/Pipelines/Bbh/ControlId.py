@@ -220,6 +220,7 @@ def control_scales(
     target_params: Dict[TargetParams, Union[float, Sequence[float]]],
     u: np.ndarray,
     num_params: int,
+    conformal_spins: Optional[Dict[TargetParams, Sequence[float]]] = None,
 ):
     """Natural magnitudes of the free data and of the residuals.
 
@@ -261,6 +262,9 @@ def control_scales(
       target_params: Target values of the control parameters.
       u: Initial free data.
       num_params: Length of the vectors of residuals and free data.
+      conformal_spins: Spin of each black hole's Kerr background, keyed by
+        its spin parameter ("DimensionlessSpinA", "DimensionlessSpinB").
+        Defaults to the target spins.
 
     Returns: (u_scale, f_scale), both of length 'num_params', such that the
       dimensionless free data is 'u / u_scale' and the dimensionless residual
@@ -304,7 +308,11 @@ def control_scales(
                 u_scale[idx] = target_mass
                 f_scale[idx] = target_mass
         if spin_key in control_params and mass_key in control_params:
-            conformal_spin = target_params[spin_key]
+            conformal_spin = (
+                target_params[spin_key]
+                if conformal_spins is None
+                else conformal_spins[spin_key]
+            )
             spin_term = 1.0 + np.sqrt(
                 1.0 - np.dot(conformal_spin, conformal_spin)
             )
@@ -1238,6 +1246,17 @@ def _free_data_from_input_file(
         conformal_mass_b=binary_data["ObjectLeft"]["KerrSchild"]["Mass"],
         horizon_rotation_a=horizon_rotation_a,
         horizon_rotation_b=horizon_rotation_b,
+        # Spins of the Kerr backgrounds (the target spins unless given)
+        conformal_spin_a=list(
+            binary_data["ObjectRight"]["KerrSchild"].get(
+                "Spin", target_params["DimensionlessSpinA"]
+            )
+        ),
+        conformal_spin_b=list(
+            binary_data["ObjectLeft"]["KerrSchild"].get(
+                "Spin", target_params["DimensionlessSpinB"]
+            )
+        ),
         center_of_mass_offset=[x_offset, y_offset, z_offset],
         linear_velocity=binary_data["LinearVelocity"],
         radial_expansion_velocity=binary_data["Expansion"],
@@ -2263,6 +2282,13 @@ def control_id(
     initial_free_data, separation = _free_data_from_input_file(
         id_metadata, id_input_file
     )
+    # Spins of the Kerr backgrounds (by default the target spins). They stay
+    # fixed, and the Kerr relations of the initial Jacobian, the scales and
+    # the step-size constraints use them.
+    conformal_spins = {
+        "DimensionlessSpinA": initial_free_data["conformal_spin_a"],
+        "DimensionlessSpinB": initial_free_data["conformal_spin_b"],
+    }
     Newtonian_x_A = (
         target_params["MassB"]
         / (target_params["MassA"] + target_params["MassB"])
@@ -2773,7 +2799,7 @@ def control_id(
             if spin_key not in control_params:
                 continue
             conformal_mass = free_data_at(u, mass_key)
-            conformal_spin = target_params[spin_key]
+            conformal_spin = conformal_spins[spin_key]
             spin_term = 1.0 + np.sqrt(
                 1 - np.dot(conformal_spin, conformal_spin)
             )
@@ -2858,7 +2884,12 @@ def control_id(
     # Only the linear algebra (the Newton step and the Broyden update) works in
     # scaled variables. Everything else keeps working in raw units.
     u_scale, f_scale = control_scales(
-        control_params, param_index_map, target_params, u, len(u)
+        control_params,
+        param_index_map,
+        target_params,
+        u,
+        len(u),
+        conformal_spins=conformal_spins,
     )
     J *= u_scale[np.newaxis, :] / f_scale[:, np.newaxis]
     if restart_from is not None:
@@ -2942,7 +2973,7 @@ def control_id(
                     delta_mass,
                     rotation,
                     delta_rotation,
-                    target_params[spin_key],
+                    conformal_spins[spin_key],
                 )
             )
         return result
