@@ -65,6 +65,8 @@ def postprocess_id(
     control_uphill_detection: bool = False,
     control_near_singular_step: NearSingularStep = DEFAULT_NEAR_SINGULAR_STEP,
     control_condition_threshold: Optional[float] = None,
+    excision_spin_a: Optional[Sequence[float]] = None,
+    excision_spin_b: Optional[Sequence[float]] = None,
     evolve: bool = False,
     eccentricity_control: bool = False,
     negative_expansion_bc: bool = True,
@@ -153,6 +155,10 @@ def postprocess_id(
       control_condition_threshold: Condition number above which that
         safeguard acts. See ControlId.py. (Default: None, Dennis & Schnabel's
         macheps^(-1/2))
+      excision_spin_a: Spin that sets the excision radius of black hole A in
+        every solve of the control loop, in place of its background spin. See
+        'id_parameters' in InitialData.py. (Default: None, the background spin)
+      excision_spin_b: Same for black hole B.
       evolve: Evolve the initial data after postprocessing (default: False).
       negative_expansion_bc: Place the excisions inside of apparent horizons.
       pipeline_dir: Directory of the simulation, in which the pipeline
@@ -282,6 +288,8 @@ def postprocess_id(
             uphill_detection=control_uphill_detection,
             near_singular_step=control_near_singular_step,
             condition_threshold=control_condition_threshold,
+            excision_spin_a=excision_spin_a,
+            excision_spin_b=excision_spin_b,
             run_convergence_tests=run_convergence_tests,
             convergence_test_tolerance=convergence_test_tolerance,
             initial_convergence_test_max_polynomial_order=(

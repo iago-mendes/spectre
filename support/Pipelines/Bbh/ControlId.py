@@ -946,6 +946,7 @@ def _convergence_test(
     elliptic_absolute_residual: Optional[float] = None,
     reuse_solves: bool = False,
     dry_run: bool = False,
+    excision_spins: Optional[Dict] = None,
 ) -> Optional[int]:
     """Test the convergence of the physical parameters with polynomial order
 
@@ -1114,6 +1115,7 @@ def _convergence_test(
                     elliptic_absolute_residual=elliptic_absolute_residual,
                     initial_guess_file_glob=initial_guess_file_glob,
                     redirect_output=True,
+                    **(excision_spins or {}),
                     **(dict(submit=False) if dry_run else {}),
                 )
                 if dry_run:
@@ -1463,6 +1465,8 @@ def _restart_control_options(
         "numeric_initial_guess_max_control_residual": (
             "numeric_initial_guess_max_control_residual"
         ),
+        "excision_spin_a": "excision_spin_a",
+        "excision_spin_b": "excision_spin_b",
     }
     control_options = {
         option: options[key]
@@ -1904,6 +1908,8 @@ def control_id(
     restart_dry_run: bool = False,
     restart_input_file_template: Optional[Union[str, Path]] = None,
     restart_previous_options: Optional[Dict] = None,
+    excision_spin_a: Optional[Sequence[float]] = None,
+    excision_spin_b: Optional[Sequence[float]] = None,
 ):
     """Control BBH physical parameters.
 
@@ -2153,6 +2159,11 @@ def control_id(
         solution into the old excisions can be a worse guess than the
         background. (Default: None, i.e., always start from the previous
         solution)
+      excision_spin_a: Spin that sets the excision radius of black hole A in
+        every solve (also of the convergence tests), in place of its background
+        spin (see 'id_parameters' in InitialData.py). Held fixed. (Default:
+        None, the background spin)
+      excision_spin_b: Same for black hole B.
       numeric_initial_guess_fallback: With 'numeric_initial_guess', watch every
         solve that starts from the previous solution, and redo it from the
         background if a full Newton step raises the residual more than
@@ -2251,6 +2262,15 @@ def control_id(
     )
     if restart_previous_options is None:
         restart_previous_options = {}
+    # Spins that set the excision radii in place of the background spins, if
+    # given (passed to every 'generate_id' and 'id_parameters')
+    excision_spins = {
+        key: list(value)
+        for key, value in dict(
+            excision_spin_a=excision_spin_a, excision_spin_b=excision_spin_b
+        ).items()
+        if value is not None
+    }
     # The input files of the solves record the options that differ from the
     # defaults (see 'generate_id')
     globalization_options = {}
@@ -2512,6 +2532,7 @@ def control_id(
             ):
                 geometry = lambda free_data: id_parameters(
                     **free_data,
+                    **excision_spins,
                     separation=separation,
                     refinement_level=refinement_level,
                     polynomial_order=polynomial_order,
@@ -2571,6 +2592,7 @@ def control_id(
                         numeric_initial_guess_in_tests=guess_in_tests,
                         elliptic_absolute_residual=elliptic_absolute_residual,
                         initial_guess_file_glob=initial_guess_file_glob,
+                        **excision_spins,
                         **(
                             dict(
                                 id_input_file_template=(
@@ -2755,6 +2777,7 @@ def control_id(
             # first solve that it would run
             reuse_solves=restart_from is not None,
             dry_run=restart_dry_run,
+            excision_spins=excision_spins,
         )
 
     # Prepare map between parameters and their indices so that we can specify
@@ -3317,6 +3340,7 @@ def control_id(
             numeric_initial_guess=numeric_initial_guess_in_tests,
             elliptic_absolute_residual=elliptic_absolute_residual,
             reuse_solves=restart_from is not None,
+            excision_spins=excision_spins,
         )
 
     iteration = 0

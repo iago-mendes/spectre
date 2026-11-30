@@ -73,6 +73,8 @@ def id_parameters(
     target_params: Dict[TargetParams, Union[float, Sequence[float]]],
     conformal_spin_a: Optional[Sequence[float]] = None,
     conformal_spin_b: Optional[Sequence[float]] = None,
+    excision_spin_a: Optional[Sequence[float]] = None,
+    excision_spin_b: Optional[Sequence[float]] = None,
 ):
     """Determine initial data parameters from options.
 
@@ -96,6 +98,11 @@ def id_parameters(
       conformal_spin_a: Spin of the larger black hole's Kerr background, which
         also sets its excision radius. Defaults to the target spin.
       conformal_spin_b: Same for the smaller black hole.
+      excision_spin_a: Spin that sets the excision radius of the larger black
+        hole in place of its background spin, which then sets only the Kerr
+        background. Defaults to the background spin. For testing whether the
+        background spin or the excision radius it implies matters.
+      excision_spin_b: Same for the smaller black hole.
     """
     for required_target in [
         "MassA",
@@ -121,7 +128,12 @@ def id_parameters(
         if conformal_spin_a is None
         else conformal_spin_a
     )
-    r_plus_A = conformal_mass_a * (1.0 + np.sqrt(1 - np.dot(chi_A, chi_A)))
+    chi_A_excision = (
+        chi_A if excision_spin_a is None else np.asarray(excision_spin_a)
+    )
+    r_plus_A = conformal_mass_a * (
+        1.0 + np.sqrt(1 - np.dot(chi_A_excision, chi_A_excision))
+    )
     Omega_A = list(horizon_rotation_a)
     Omega_A[2] += orbital_angular_velocity
     chi_B = np.asarray(
@@ -129,7 +141,12 @@ def id_parameters(
         if conformal_spin_b is None
         else conformal_spin_b
     )
-    r_plus_B = conformal_mass_b * (1.0 + np.sqrt(1 - np.dot(chi_B, chi_B)))
+    chi_B_excision = (
+        chi_B if excision_spin_b is None else np.asarray(excision_spin_b)
+    )
+    r_plus_B = conformal_mass_b * (
+        1.0 + np.sqrt(1 - np.dot(chi_B_excision, chi_B_excision))
+    )
     Omega_B = list(horizon_rotation_b)
     Omega_B[2] += orbital_angular_velocity
     if negative_expansion_bc:
@@ -268,6 +285,8 @@ def generate_id(
     horizon_rotation_b: Optional[Sequence[float]] = None,
     conformal_spin_a: Optional[Sequence[float]] = None,
     conformal_spin_b: Optional[Sequence[float]] = None,
+    excision_spin_a: Optional[Sequence[float]] = None,
+    excision_spin_b: Optional[Sequence[float]] = None,
     center_of_mass_offset: Sequence[float] = [0.0, 0.0, 0.0],
     linear_velocity: Sequence[float] = [0.0, 0.0, 0.0],
     # Resolution
@@ -561,6 +580,8 @@ def generate_id(
         target_params=target_params,
         conformal_spin_a=conformal_spin_a,
         conformal_spin_b=conformal_spin_b,
+        excision_spin_a=excision_spin_a,
+        excision_spin_b=excision_spin_b,
     )
     logger.debug(f"Initial data parameters: {pretty_repr(id_params)}")
 

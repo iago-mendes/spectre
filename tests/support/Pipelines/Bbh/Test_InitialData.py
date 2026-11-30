@@ -156,6 +156,35 @@ class TestInitialData(unittest.TestCase):
                 "XLeft",
             ]:
                 self.assertEqual(background[key], default[key], key)
+        # An excision spin sets the excision radius instead of the background
+        # spin; the background stays. Given equal to the background spin, it
+        # changes nothing.
+        self.assertEqual(
+            id_parameters(
+                **options,
+                conformal_spin_a=[0.0, 0.0, 0.995],
+                excision_spin_a=[0.0, 0.0, 0.995],
+            ),
+            background,
+        )
+        decoupled = id_parameters(
+            **options,
+            conformal_spin_a=[0.0, 0.0, 0.995],
+            excision_spin_a=[0.0, 0.0, 0.999],
+        )
+        self.assertEqual(
+            decoupled["ExcisionRadiusRight"], default["ExcisionRadiusRight"]
+        )
+        for key in default:
+            if key not in ["ExcisionRadiusRight", "ObjectAOuterRadius"]:
+                self.assertEqual(decoupled[key], background[key], key)
+        decoupled_b = id_parameters(**options, excision_spin_b=[0.0, 0.0, 0.0])
+        self.assertAlmostEqual(
+            decoupled_b["ExcisionRadiusLeft"], 0.97 * 0.4 * 2.0
+        )
+        self.assertEqual(
+            decoupled_b["ExcisionRadiusRight"], default["ExcisionRadiusRight"]
+        )
 
     def test_small_separation(self):
         mass_ratio = 1.0e4
