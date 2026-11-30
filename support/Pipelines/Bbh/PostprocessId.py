@@ -65,6 +65,7 @@ def postprocess_id(
     control_uphill_detection: bool = False,
     control_near_singular_step: NearSingularStep = DEFAULT_NEAR_SINGULAR_STEP,
     control_condition_threshold: Optional[float] = None,
+    control_conformal_spin_a: bool = False,
     evolve: bool = False,
     eccentricity_control: bool = False,
     negative_expansion_bc: bool = True,
@@ -153,6 +154,9 @@ def postprocess_id(
       control_condition_threshold: Condition number above which that
         safeguard acts. See ControlId.py. (Default: None, Dennis & Schnabel's
         macheps^(-1/2))
+      control_conformal_spin_a: Also control the magnitude of the Kerr
+        background spin of black hole A, in addition to its horizon rotation.
+        See ControlId.py. (Default: False)
       evolve: Evolve the initial data after postprocessing (default: False).
       negative_expansion_bc: Place the excisions inside of apparent horizons.
       pipeline_dir: Directory of the simulation, in which the pipeline
@@ -282,6 +286,7 @@ def postprocess_id(
             uphill_detection=control_uphill_detection,
             near_singular_step=control_near_singular_step,
             condition_threshold=control_condition_threshold,
+            control_conformal_spin_a=control_conformal_spin_a,
             run_convergence_tests=run_convergence_tests,
             convergence_test_tolerance=convergence_test_tolerance,
             initial_convergence_test_max_polynomial_order=(

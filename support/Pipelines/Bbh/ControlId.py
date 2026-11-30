@@ -115,6 +115,9 @@ DEFAULT_GLOBALIZATION_FALLBACK: GlobalizationFallback = "reset"
 # Step of a finite-difference column in scaled free data (as the
 # finite-difference checks of the Jacobian, 'experiments/fd_jacobian')
 FINITE_DIFFERENCE_STEP = 1.0e-4
+# Largest magnitude of a Kerr background spin that the control of the
+# background spin (see 'control_conformal_spin_a' in 'control_id') may reach
+MAX_CONFORMAL_SPIN = 1.0 - 1.0e-5
 # Columns of the finite-difference fallback: the free data whose component of
 # the rejected step is at least this fraction of its largest, at most this many
 FINITE_DIFFERENCE_COLUMN_FRACTION = 0.1
@@ -470,7 +473,15 @@ def near_singular_newton_step(
     )
     jacobian = np.asarray(jacobian, dtype=float)
     residual = np.asarray(residual, dtype=float)
-    U, singular_values, Vt = np.linalg.svd(jacobian)
+    # A Jacobian with more columns (free data) than rows (residuals), e.g.
+    # with the control of the background spin, has a family of solutions of
+    # J du = -F: the step is the one of minimum norm, and the singular
+    # directions are those of its thin SVD
+    square = jacobian.shape[0] == jacobian.shape[1]
+    if square:
+        U, singular_values, Vt = np.linalg.svd(jacobian)
+    else:
+        U, singular_values, Vt = np.linalg.svd(jacobian, full_matrices=False)
     condition = (
         singular_values[0] / singular_values[-1]
         if singular_values[-1] > 0.0
@@ -478,11 +489,13 @@ def near_singular_newton_step(
     )
     info = dict(condition=condition, regularized=False, mu=np.nan, rank=np.nan)
     if method == "none" or condition <= condition_threshold:
-        return -np.linalg.solve(jacobian, residual), info
+        if square:
+            return -np.linalg.solve(jacobian, residual), info
+        return -np.linalg.lstsq(jacobian, residual, rcond=None)[0], info
     info["regularized"] = True
     if method == "levenberg_marquardt":
         normal_matrix = np.dot(jacobian.T, jacobian)
-        size = len(residual)
+        size = jacobian.shape[1]
         mu = max(
             np.sqrt(size * np.finfo(float).eps)
             * np.linalg.norm(normal_matrix, 1),
@@ -1888,6 +1901,7 @@ def control_id(
     uphill_detection: bool = False,
     near_singular_step: NearSingularStep = DEFAULT_NEAR_SINGULAR_STEP,
     condition_threshold: Optional[float] = None,
+    control_conformal_spin_a: bool = False,
     run_convergence_tests: bool = False,
     convergence_test_tolerance: float = DEFAULT_CONVERGENCE_TEST_TOLERANCE,
     initial_convergence_test_max_polynomial_order: Optional[int] = None,
@@ -2109,6 +2123,23 @@ def control_id(
         the trust radius never exceeds it. (Default: None, i.e., 100 times
         max(|u / u_scale|, number of free data), as Numerical Recipes'
         'newt', which only guards against absurd steps)
+      control_conformal_spin_a: Also control the magnitude s of the spin of
+        black hole A's Kerr background (the free data 'conformal_spin_a',
+        along its initial direction), in addition to its horizon rotation.
+        With the background spin fixed at the target, the measured spin can
+        have a ceiling below the target near extremality (Lovelace et al.
+        2008 found the largest reachable spin set by the background spin). s
+        is one more free datum, the last one, with scale 1, so the scaled
+        Jacobian has one column more than rows and the Newton step is the
+        solution of J du = -F of minimum norm in scaled variables. Its
+        column starts at zero and the first solve of the loop measures it by
+        a finite difference (scaled step 1e-4, as the 'finite_difference'
+        fallback); a 'reset' fallback keeps it. Everything that uses the
+        background spin of black hole A (the initial Jacobian, the scales,
+        the effective-spin step limit) uses the current s, and the 'spin'
+        step-size constraint keeps s <= MAX_CONFORMAL_SPIN. Needs a
+        'globalization' and control of 'DimensionlessSpinA'; a loop with
+        this option can't be restarted yet. (Default: False)
       run_convergence_tests: Run resolution convergence tests. A test before
         the control loop selects the polynomial order for the control loop,
         and a test after the control loop checks that it was appropriate. The
@@ -2244,6 +2275,19 @@ def control_id(
     assert (
         condition_threshold is None or condition_threshold > 1.0
     ), "The 'condition_threshold' must be > 1."
+    if control_conformal_spin_a:
+        assert globalization != "none", (
+            "The control of the background spin, 'control_conformal_spin_a',"
+            " needs a 'globalization' (its Jacobian is not square)."
+        )
+        assert "DimensionlessSpinA" in control_params, (
+            "The control of the background spin, 'control_conformal_spin_a',"
+            " needs the control of 'DimensionlessSpinA'."
+        )
+        assert restart_from is None, (
+            "A control loop with 'control_conformal_spin_a' can't be"
+            " restarted yet."
+        )
     resolved_condition_threshold = (
         DEFAULT_CONDITION_THRESHOLD
         if condition_threshold is None
@@ -2289,6 +2333,19 @@ def control_id(
         "DimensionlessSpinA": initial_free_data["conformal_spin_a"],
         "DimensionlessSpinB": initial_free_data["conformal_spin_b"],
     }
+    # With 'control_conformal_spin_a' the magnitude of the background spin of
+    # black hole A is the last free datum, along this fixed direction
+    if control_conformal_spin_a:
+        initial_conformal_spin_a = np.asarray(
+            initial_free_data["conformal_spin_a"], dtype=float
+        )
+        assert np.linalg.norm(initial_conformal_spin_a) > 0.0, (
+            "The control of the background spin needs a nonzero initial"
+            " 'conformal_spin_a' to fix its direction."
+        )
+        conformal_spin_direction_a = initial_conformal_spin_a / np.linalg.norm(
+            initial_conformal_spin_a
+        )
     Newtonian_x_A = (
         target_params["MassB"]
         / (target_params["MassA"] + target_params["MassB"])
@@ -2323,6 +2380,8 @@ def control_id(
         else:
             residual_legend.extend([f"{param}_{xyz}" for xyz in "xyz"])
             free_data_legend.extend([f"{free_data}_{xyz}" for xyz in "xyz"])
+    if control_conformal_spin_a:
+        free_data_legend.append("conformal_spin_magnitude_a")
     for residual in residual_legend:
         for free_data in [
             FreeDataFromParams[param] for param in control_params
@@ -2333,6 +2392,8 @@ def control_id(
                 jacobian_legend.extend(
                     [f"d{residual} / d{free_data}_{xyz}" for xyz in "xyz"]
                 )
+        if control_conformal_spin_a:
+            jacobian_legend.append(f"d{residual} / dconformal_spin_magnitude_a")
 
     # Restart: the recorded runs and diagnostic data of the previous loop
     recorded_runs: List[Segment] = []
@@ -2479,6 +2540,10 @@ def control_id(
                     free_data[key] = next(u_iterator)
                 else:
                     free_data[key] = [next(u_iterator) for _ in range(3)]
+            if control_conformal_spin_a:
+                free_data["conformal_spin_a"] = list(
+                    next(u_iterator) * conformal_spin_direction_a
+                )
 
             # Start from the solution of the previous solve, unless the
             # previous control residual or the step of the free data is too
@@ -2696,6 +2761,11 @@ def control_id(
             u = np.append(u, [initial_free_data[key]])
         else:
             u = np.append(u, initial_free_data[key])
+    if control_conformal_spin_a:
+        u = np.append(u, [np.linalg.norm(initial_conformal_spin_a)])
+    # Number of residuals, i.e., of rows of the Jacobian. Its columns are the
+    # free data 'u', one more with 'control_conformal_spin_a'.
+    num_residuals = len(u) - (1 if control_conformal_spin_a else 0)
 
     # Initial residual. 'F' has the delayed components zeroed while their
     # control is delayed, 'F_measured' doesn't.
@@ -2774,12 +2844,25 @@ def control_id(
         idx = param_index_map[key]
         return u[idx] if key in ScalarQuantities else u[idx : idx + 3]
 
+    def conformal_spin_at(u, spin_key):
+        """Spin of the Kerr background of a black hole at the free data 'u':
+        the controlled magnitude along its direction with
+        'control_conformal_spin_a' (black hole A), else the fixed one."""
+        if control_conformal_spin_a and spin_key == "DimensionlessSpinA":
+            return u[-1] * conformal_spin_direction_a
+        return conformal_spins[spin_key]
+
     def initial_jacobian(u):
         """The approximate Jacobian of the papers, in raw units, evaluated at
         the free data 'u'. The control loop starts from it at the initial
         free data, and a globalization resets to it (see 'globalization')."""
-        # Initialize Jacobian as an identity matrix
-        J = np.identity(len(u))
+        # Initialize Jacobian as an identity matrix. With
+        # 'control_conformal_spin_a' it has a last column for the background
+        # spin, which starts at zero (the first solve measures it).
+        if control_conformal_spin_a:
+            J = np.eye(num_residuals, len(u))
+        else:
+            J = np.identity(len(u))
 
         # Adjust non-unity components of the Jacobian
         #
@@ -2799,7 +2882,7 @@ def control_id(
             if spin_key not in control_params:
                 continue
             conformal_mass = free_data_at(u, mass_key)
-            conformal_spin = conformal_spins[spin_key]
+            conformal_spin = conformal_spin_at(u, spin_key)
             spin_term = 1.0 + np.sqrt(
                 1 - np.dot(conformal_spin, conformal_spin)
             )
@@ -2889,8 +2972,19 @@ def control_id(
         target_params,
         u,
         len(u),
-        conformal_spins=conformal_spins,
+        conformal_spins=(
+            {
+                spin_key: conformal_spin_at(u, spin_key)
+                for spin_key in conformal_spins
+            }
+            if control_conformal_spin_a
+            else conformal_spins
+        ),
     )
+    if control_conformal_spin_a:
+        # The background spin has scale 1, like the spin residuals, and the
+        # residuals are one fewer than the free data
+        f_scale = f_scale[:num_residuals]
     J *= u_scale[np.newaxis, :] / f_scale[:, np.newaxis]
     if restart_from is not None:
         check_replay("ControlScales", 0, np.concatenate([u_scale, f_scale]))
@@ -2973,7 +3067,7 @@ def control_id(
                     delta_mass,
                     rotation,
                     delta_rotation,
-                    conformal_spins[spin_key],
+                    conformal_spin_at(u, spin_key),
                 )
             )
         return result
@@ -3001,15 +3095,34 @@ def control_id(
                 alphas["com"] = float(
                     np.clip((MIN_X_A - x_A) / Delta_u[idx], 0.0, 1.0)
                 )
+        # The controlled background spin stays in [0, MAX_CONFORMAL_SPIN]
+        if control_conformal_spin_a and Delta_u[-1] != 0.0:
+            if u[-1] + Delta_u[-1] > MAX_CONFORMAL_SPIN:
+                alphas["spin"] = min(
+                    alphas["spin"],
+                    max(0.0, (MAX_CONFORMAL_SPIN - u[-1]) / Delta_u[-1]),
+                )
+            elif u[-1] + Delta_u[-1] < 0.0:
+                alphas["spin"] = min(alphas["spin"], -u[-1] / Delta_u[-1])
         # Effective spin of each black hole stays below MAX_EFFECTIVE_SPIN
-        for (
+        for hole, (
             mass,
             delta_mass,
             rotation,
             delta_rotation,
             conformal_spin,
-        ) in horizon_free_data(u, Delta_u):
-            if delta_mass == 0.0 and not np.any(delta_rotation):
+        ) in enumerate(horizon_free_data(u, Delta_u)):
+            if control_conformal_spin_a and hole == 0:
+                # The horizon radius rbar falls as the background spin
+                # grows, so the smaller of the spins before and after the
+                # step bounds the effective spin along it
+                conformal_spin = min(u[-1], u[-1] + Delta_u[-1]) * (
+                    conformal_spin_direction_a
+                )
+                if delta_mass == 0.0 and not np.any(delta_rotation):
+                    if Delta_u[-1] == 0.0:
+                        continue
+            elif delta_mass == 0.0 and not np.any(delta_rotation):
                 continue
             alphas["spin"] = min(
                 alphas["spin"],
@@ -3359,8 +3472,14 @@ def control_id(
         active = (
             ~delayed_indices if delay_control else np.ones(len(u), dtype=bool)
         )
+        if control_conformal_spin_a and delay_control:
+            # The background spin is never delayed
+            active = np.append(active, [True])
+        # The rows of the controlled parameters: the columns of their free
+        # data, without the background spin's
+        active_rows = active[:num_residuals]
         scaled_F = F_measured / f_scale
-        f_before = 0.5 * np.dot(scaled_F[active], scaled_F[active])
+        f_before = 0.5 * np.dot(scaled_F[active_rows], scaled_F[active_rows])
         # Solves of this iteration, and of its current direction
         trial = 0
         direction_trials = 0
@@ -3378,6 +3497,17 @@ def control_id(
         # step), and the columns measured so far
         probes = []
         probe_columns = {}
+        if control_conformal_spin_a and iteration == 1:
+            # The first solve measures the column of the background spin by a
+            # finite difference, upward unless that leaves its bound
+            step = FINITE_DIFFERENCE_STEP
+            if u[-1] + step * u_scale[-1] > MAX_CONFORMAL_SPIN:
+                step = -step
+            probes.append((len(u) - 1, step))
+            logger.info(
+                "Measuring the column of the background spin of black hole A"
+                " by a finite difference."
+            )
 
         def fallback(method, fallback_method, reason, reference_step):
             """When a globalization finds no acceptable step from the current
@@ -3459,9 +3589,15 @@ def control_id(
                     else "."
                 )
             )
+            if control_conformal_spin_a:
+                measured_spin_column = J[:, -1].copy()
             J = initial_jacobian(u) * (
                 u_scale[np.newaxis, :] / f_scale[:, np.newaxis]
             )
+            if control_conformal_spin_a:
+                # The initial approximation has no column for the background
+                # spin: keep the one measured so far
+                J[:, -1] = measured_spin_column
             if rejected:
                 scaled_step, trial_F = min(
                     rejected, key=lambda entry: np.linalg.norm(entry[0])
@@ -3475,7 +3611,7 @@ def control_id(
                 )
                 # E.g., a step that changed no residual makes the update
                 # singular along it
-                if np.linalg.cond(updated_J[np.ix_(active, active)]) < (
+                if np.linalg.cond(updated_J[np.ix_(active_rows, active)]) < (
                     MAX_RESET_JACOBIAN_CONDITION
                 ):
                     J = updated_J
@@ -3536,7 +3672,7 @@ def control_id(
                 trial += 1
                 scaled_trial_F = trial_F / f_scale
                 f_after = 0.5 * np.dot(
-                    scaled_trial_F[active], scaled_trial_F[active]
+                    scaled_trial_F[active_rows], scaled_trial_F[active_rows]
                 )
                 probe_columns[j] = (scaled_trial_F - scaled_F) / (
                     scaled_Delta_u[j]
@@ -3652,11 +3788,11 @@ def control_id(
                         )
             else:
                 # Newton step and gradient of f of the controlled rows
-                active_jacobian = J[np.ix_(active, active)]
+                active_jacobian = J[np.ix_(active_rows, active)]
                 newton_step = np.zeros(len(u))
                 newton_step[active], near_singular = near_singular_newton_step(
                     active_jacobian,
-                    scaled_F[active],
+                    scaled_F[active_rows],
                     near_singular_method,
                     near_singular_threshold,
                 )
@@ -3677,7 +3813,9 @@ def control_id(
                         )
                     )
                 gradient = np.zeros(len(u))
-                gradient[active] = np.dot(active_jacobian.T, scaled_F[active])
+                gradient[active] = np.dot(
+                    active_jacobian.T, scaled_F[active_rows]
+                )
                 if method == "line_search":
                     if line_search is None:
                         # A new direction: the Newton step, at most
@@ -3762,13 +3900,13 @@ def control_id(
                     # predicts the change -F by construction
                     predicted_change = -scaled_F
             # The model of f after the step, and its slope along the step
-            active_jacobian = J[np.ix_(active, active)]
-            model_F = scaled_F[active] + np.dot(
+            active_jacobian = J[np.ix_(active_rows, active)]
+            model_F = scaled_F[active_rows] + np.dot(
                 active_jacobian, scaled_Delta_u[active]
             )
             f_model = 0.5 * np.dot(model_F, model_F)
             slope = np.dot(
-                np.dot(active_jacobian.T, scaled_F[active]),
+                np.dot(active_jacobian.T, scaled_F[active_rows]),
                 scaled_Delta_u[active],
             )
 
@@ -3783,7 +3921,7 @@ def control_id(
             direction_trials += 1
             scaled_trial_F = trial_F / f_scale
             f_after = 0.5 * np.dot(
-                scaled_trial_F[active], scaled_trial_F[active]
+                scaled_trial_F[active_rows], scaled_trial_F[active_rows]
             )
             predicted_reduction = f_before - f_model
             rho = (

@@ -28,6 +28,7 @@ from spectre.Pipelines.Bbh.ControlId import (
     GLOBALIZATION_MAX_TRIALS,
     GLOBALIZATIONS,
     LEGACY_GLOBALIZATION_COLUMNS,
+    MAX_CONFORMAL_SPIN,
     MAX_EFFECTIVE_SPIN,
     NEAR_SINGULAR_STEPS,
     UnconvergedSolveError,
@@ -380,6 +381,33 @@ class TestNearSingularNewtonStep(unittest.TestCase):
         J, _, _ = self.jacobian([1.0, 1.0e-7])
         _, info = near_singular_newton_step(J, U[:, 1], "levenberg_marquardt")
         self.assertFalse(info["regularized"])
+
+
+class TestWideJacobianStep(unittest.TestCase):
+    """The Newton step of a Jacobian with more columns than rows (the control
+    of the background spin) is the solution of J du = -F of minimum norm"""
+
+    def test_minimum_norm_step(self):
+        J = np.array([[2.0, 0.5, 0.1], [0.3, 1.0, -0.4]])
+        F = np.array([0.2, -0.7])
+        for method in NEAR_SINGULAR_STEPS:
+            step, info = near_singular_newton_step(J, F, method, 1.0e8)
+            npt.assert_allclose(step, -np.linalg.pinv(J) @ F, rtol=1e-12)
+            npt.assert_allclose(J @ step, -F, rtol=1e-12)
+            self.assertFalse(info["regularized"])
+
+    def test_regularized(self):
+        # A nearly null direction among the rows: both safeguards act, and
+        # their steps have the size of the free data
+        J = np.array([[1.0, 1.0, 0.0], [1.0, 1.0 + 1.0e-9, 0.0]])
+        F = np.array([1.0e-3, 2.0e-3])
+        lm, info = near_singular_newton_step(J, F, "levenberg_marquardt", 1.0e3)
+        self.assertTrue(info["regularized"])
+        self.assertEqual(lm.shape, (3,))
+        tsvd, info = near_singular_newton_step(J, F, "truncated_svd", 1.0e3)
+        self.assertEqual(info["rank"], 1)
+        self.assertEqual(tsvd.shape, (3,))
+        self.assertAlmostEqual(tsvd[2], 0.0, delta=1.0e-14)
 
 
 def measured_params_at(P: int):
@@ -2059,6 +2087,193 @@ class TestGlobalization(unittest.TestCase):
             column(rows, "StepLength"), max_step * (1.0 + 1.0e-12)
         )
         npt.assert_array_equal(column(rows, "MaxStep"), max_step)
+
+
+# A mocked control loop of the masses and spins in which the measured spin of
+# black hole A saturates below a ceiling set by its background spin s:
+# chi_A,z = c(s) tanh(-Omega_A,z / c(s)) with c(s) = s - CEILING_GAP. With
+# s at the target spin the target is out of reach, as the near-extremal floors.
+CEILING_GAP = 0.05
+CEILING_TARGET_SPIN = 0.3
+CEILING_INITIAL_ROTATION = -0.2
+
+
+def ceiling_measured_params(run_dir, control_params):
+    free_data = json.loads((Path(run_dir) / "free_data.json").read_text())
+    ceiling = free_data["conformal_spin_a"][2] - CEILING_GAP
+    rotation_a = np.asarray(free_data["horizon_rotation_a"])
+    rotation_b = np.asarray(free_data["horizon_rotation_b"])
+    return {
+        "MassA": mock_mass(free_data["conformal_mass_a"]),
+        "MassB": mock_mass(free_data["conformal_mass_b"]),
+        "DimensionlessSpinA": np.array(
+            [
+                -rotation_a[0],
+                -rotation_a[1],
+                ceiling * np.tanh(-rotation_a[2] / ceiling),
+            ]
+        ),
+        "DimensionlessSpinB": -rotation_b,
+    }
+
+
+def ceiling_generate_id(target_params, segments_dir, **kwargs):
+    """Runs the next segment, recording the free data of the mock above"""
+    num_segments = len(list(Path(segments_dir).glob("[0-9]*_InitialData")))
+    run_dir = Path(segments_dir) / f"{num_segments:04d}_InitialData"
+    free_data = {
+        key: (
+            list(np.asarray(kwargs[key], dtype=float).flat)
+            if key != "conformal_mass_a" and key != "conformal_mass_b"
+            else kwargs[key]
+        )
+        for key in [
+            "conformal_mass_a",
+            "conformal_mass_b",
+            "horizon_rotation_a",
+            "horizon_rotation_b",
+            "conformal_spin_a",
+        ]
+    }
+    write_seeding_segment(run_dir, free_data, GOOD_SOLVE_OUTPUT)
+
+
+class TestConformalSpinControl(unittest.TestCase):
+    """The control of the background spin of black hole A
+    ('control_conformal_spin_a')"""
+
+    def setUp(self):
+        self.test_dir = Path(
+            unit_test_build_path(),
+            "support/Pipelines/Bbh/ControlIdConformalSpin",
+        )
+        shutil.rmtree(self.test_dir, ignore_errors=True)
+
+    def tearDown(self):
+        shutil.rmtree(self.test_dir, ignore_errors=True)
+
+    def run_control(self, name, **kwargs):
+        """Returns the tables of 'ControlParams.h5' and the error that stopped
+        the loop, if any"""
+        id_dir = self.test_dir / name / "ID"
+        run_dir = id_dir / "0000_InitialData"
+        metadata, body = seeding_input_file()
+        metadata["TargetParams"]["DimensionlessSpinA"] = [
+            0.0,
+            0.0,
+            CEILING_TARGET_SPIN,
+        ]
+        binary = body["Background"]["Binary"]
+        binary["ObjectRight"]["KerrSchild"]["Spin"] = [
+            0.0,
+            0.0,
+            CEILING_TARGET_SPIN,
+        ]
+        body["DomainCreator"]["BinaryCompactObject"]["ObjectA"] = {
+            "Interior": {
+                "ExciseWithBoundaryCondition": {
+                    "ApparentHorizon": {
+                        "Rotation": [
+                            0.0,
+                            0.0,
+                            CEILING_INITIAL_ROTATION
+                            + binary["AngularVelocity"],
+                        ]
+                    }
+                }
+            }
+        }
+        write_seeding_segment(
+            run_dir,
+            {
+                "conformal_mass_a": INITIAL_CONFORMAL_MASS,
+                "conformal_mass_b": INITIAL_CONFORMAL_MASS,
+                # The free data of the input file: the horizon rotations
+                # without the orbital angular velocity
+                "horizon_rotation_a": [0.0, 0.0, CEILING_INITIAL_ROTATION],
+                "horizon_rotation_b": [0.0, 0.0, -binary["AngularVelocity"]],
+                "conformal_spin_a": [0.0, 0.0, CEILING_TARGET_SPIN],
+            },
+            GOOD_SOLVE_OUTPUT,
+        )
+        with open(run_dir / "InitialData.yaml", "w") as open_input_file:
+            yaml.safe_dump_all([metadata, body], open_input_file)
+        error = None
+        with (
+            patch(
+                "spectre.Pipelines.Bbh.ControlId.generate_id",
+                side_effect=ceiling_generate_id,
+            ),
+            patch(
+                "spectre.Pipelines.Bbh.ControlId._measured_params",
+                side_effect=ceiling_measured_params,
+            ),
+        ):
+            try:
+                control_id(
+                    id_input_file_path=run_dir / "InitialData.yaml",
+                    control_params=SEEDING_CONTROL_PARAMS,
+                    residual_tolerance=1.0e-8,
+                    **{
+                        "globalization": "trust_region",
+                        "globalization_fallback": "finite_difference",
+                        "step_size_constraints": ["spin"],
+                        **kwargs,
+                    },
+                )
+            except RuntimeError as stop:
+                error = stop
+        tables = {
+            table: _read_dat(id_dir / "ControlParams.h5", table)
+            for table in ["FreeData", "Residuals", "Jacobian", "Globalization"]
+        }
+        with spectre_h5.H5File(
+            str(id_dir / "ControlParams.h5"), "r"
+        ) as open_file:
+            tables["FreeDataLegend"] = list(
+                open_file.get_dat("FreeData").get_legend()
+            )
+        return tables, error
+
+    def test_ceiling_without_the_option(self):
+        # The measured spin can't exceed c(s) = target - CEILING_GAP
+        tables, _ = self.run_control("fixed", max_iterations=30)
+        self.assertGreaterEqual(
+            np.min(np.max(np.abs(tables["Residuals"]), axis=1)),
+            CEILING_GAP * (1.0 - 1.0e-12),
+        )
+        self.assertEqual(tables["FreeData"].shape[1], 8)
+
+    def test_control_of_the_background_spin(self):
+        tables, error = self.run_control(
+            "controlled", max_iterations=60, control_conformal_spin_a=True
+        )
+        self.assertIsNone(error)
+        residuals = tables["Residuals"]
+        self.assertLess(np.max(np.abs(residuals[-1])), 1.0e-8)
+        # The background spin is the last free datum, measured first by a
+        # finite difference, and it rose above the target by more than the gap
+        self.assertEqual(
+            tables["FreeDataLegend"][-1], "conformal_spin_magnitude_a"
+        )
+        free_data = tables["FreeData"]
+        self.assertEqual(free_data.shape[1], 9)
+        self.assertEqual(free_data[0, -1], CEILING_TARGET_SPIN)
+        self.assertAlmostEqual(
+            free_data[1, -1], CEILING_TARGET_SPIN + FINITE_DIFFERENCE_STEP
+        )
+        globalization = tables["Globalization"]
+        self.assertEqual(column(globalization, "Kind")[0], 1.0)
+        self.assertGreater(free_data[-1, -1], CEILING_TARGET_SPIN + CEILING_GAP)
+        self.assertLessEqual(np.max(free_data[:, -1]), MAX_CONFORMAL_SPIN)
+        # J has 8 rows (residuals) and 9 columns (free data)
+        self.assertEqual(tables["Jacobian"].shape[1], 8 * 9)
+
+    def test_option_needs_a_globalization(self):
+        with self.assertRaisesRegex(AssertionError, "globalization"):
+            self.run_control(
+                "none", globalization="none", control_conformal_spin_a=True
+            )
 
 
 class TestEllipticSolveConvergence(unittest.TestCase):
