@@ -35,6 +35,7 @@ from spectre.Pipelines.Bbh.ControlId import (
     _convergence_test,
     _optimal_polynomial_order,
     _read_dat,
+    _residual_tolerance_history,
     _seeded_solve_failure,
     _watch_seeded_solve,
     control_id,
@@ -3081,6 +3082,47 @@ class TestRestartControlId(unittest.TestCase):
                 record["changed_options"],
                 {"control_residual_tolerance": dict(old=1.0e-4, new=1.0e-8)},
             )
+
+    def test_restart_of_restart_with_lower_tolerance(self):
+        # A restart of a restart that lowered the tolerance replays each solve
+        # with the tolerance it ran with, and lowers from the last one
+        reference_dir, reference_calls, _ = self.run_control(
+            "Reference", control_globalization="trust_region"
+        )
+        loose_dir, loose_calls, _ = self.run_control(
+            "Loose",
+            control_globalization="trust_region",
+            control_residual_tolerance=1.0e-4,
+        )
+        middle_dir, middle_calls, _ = self.restart(
+            loose_dir, "Middle", residual_tolerance=1.0e-6
+        )
+        num_loose = len(loose_calls)
+        num_middle = num_loose + len(middle_calls)
+        # Each loop converged before the next one's tolerance
+        self.assertGreater(len(middle_calls), 0)
+        self.assertLess(num_middle, len(reference_calls))
+        self.assertEqual(
+            _residual_tolerance_history(middle_dir, 1.0e-4),
+            [(0, 1.0e-4), (num_loose + 1, 1.0e-6)],
+        )
+        # The previous tolerance is the middle loop's, so a tolerance between
+        # the two is higher, not lower
+        with self.assertRaisesRegex(ValueError, "can only lower"):
+            self.restart(middle_dir, "Higher", residual_tolerance=1.0e-5)
+        restart_dir, restart_calls, _ = self.restart(
+            middle_dir, "Restart", residual_tolerance=1.0e-8
+        )
+        self.assertEqual(
+            without_globs(restart_calls),
+            without_globs(reference_calls[num_middle:]),
+        )
+        self.assertSameControlParams(restart_dir, reference_dir)
+        record = yaml.safe_load((restart_dir / "Restart.yaml").read_text())
+        self.assertEqual(
+            record["changed_options"],
+            {"control_residual_tolerance": dict(old=1.0e-6, new=1.0e-8)},
+        )
 
     def test_restart_with_finite_differences(self):
         # Measured masses that fall with the conformal masses: the trust

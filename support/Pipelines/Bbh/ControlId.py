@@ -1397,14 +1397,50 @@ def _restart_input_file_template(directory: Path, options: Dict) -> Path:
     return template
 
 
+def _residual_tolerance_history(
+    restart_from: Path, first_tolerance: float
+) -> List[Tuple[int, float]]:
+    """Residual tolerances with which the solves of the control loop in
+    'restart_from' ran, as (first solve, tolerance) pairs: the
+    'first_tolerance' of its first run's input file from solve 0, and the
+    tolerance of each restart in its chain (their 'Restart.yaml') from the
+    solve after the one it restarted from"""
+    record_file = Path(restart_from) / "Restart.yaml"
+    if not record_file.exists():
+        return [(0, first_tolerance)]
+    with open(record_file, "r") as open_record:
+        record = yaml.safe_load(open_record)
+    restart_iteration = int(record["restart_iteration"])
+    history = [
+        (first_solve, tolerance)
+        for first_solve, tolerance in _residual_tolerance_history(
+            Path(record["restart_from"]), first_tolerance
+        )
+        if first_solve <= restart_iteration
+    ]
+    return history + [
+        (
+            restart_iteration + 1,
+            float(
+                record["options"].get(
+                    "residual_tolerance", DEFAULT_RESIDUAL_TOLERANCE
+                )
+            ),
+        )
+    ]
+
+
 def _restart_control_options(
     restart_from: Path, overrides: Dict
-) -> Tuple[Dict, Dict, List[Segment], List[Segment]]:
+) -> Tuple[Dict, Dict, List[Segment], List[Segment], List[Tuple[int, float]]]:
     """Options of the restarted control loop: the previous loop's (from the
     'Next' section of its first run's input file), with the 'overrides'.
     Returns the options as the arguments of 'control_id', the changed options
-    as keys of the 'Next' section with their old and new values, and the
-    segments and completed runs of the previous loop."""
+    as keys of the 'Next' section with their old and new values, the
+    segments and completed runs of the previous loop, and the residual
+    tolerances of its solves (see '_residual_tolerance_history'), the last of
+    which is the previous loop's tolerance (also when it was a restart that
+    changed it)."""
     unknown = set(overrides) - set(RESTART_OPTIONS)
     if unknown:
         raise ValueError(
@@ -1475,6 +1511,15 @@ def _restart_control_options(
         for key, option in option_names.items()
         if key in options
     }
+    residual_tolerance_history = _residual_tolerance_history(
+        restart_from,
+        float(
+            control_options.get(
+                "residual_tolerance", DEFAULT_RESIDUAL_TOLERANCE
+            )
+        ),
+    )
+    control_options["residual_tolerance"] = residual_tolerance_history[-1][1]
     defaults = dict(
         step_size_constraints=list(DEFAULT_STEP_SIZE_CONSTRAINTS),
         max_iterations=DEFAULT_MAX_ITERATIONS,
@@ -1505,7 +1550,13 @@ def _restart_control_options(
         f"The first run of the control loop in '{restart_from}' didn't"
         " complete, so there is nothing to restart from."
     )
-    return control_options, changed, segments, completed
+    return (
+        control_options,
+        changed,
+        segments,
+        completed,
+        residual_tolerance_history,
+    )
 
 
 def _link_finished_test_solves(
@@ -1668,9 +1719,13 @@ def restart_control_id(
         " of the previous one."
     )
     overrides = {key: value for key, value in overrides.items() if value}
-    control_options, changed, segments, completed = _restart_control_options(
-        restart_from, overrides
-    )
+    (
+        control_options,
+        changed,
+        segments,
+        completed,
+        residual_tolerance_history,
+    ) = _restart_control_options(restart_from, overrides)
     last_iteration = len(completed) - 1
     if restart_iteration is None:
         restart_iteration = last_iteration
@@ -1732,6 +1787,7 @@ def restart_control_id(
             if key in changed
             else control_options.get(option, default)
         )
+    previous_options["residual_tolerance_history"] = residual_tolerance_history
 
     if scheduler:
         # Check the restart before scheduling it
@@ -2233,7 +2289,9 @@ def control_id(
       restart_previous_options: The 'broyden_update', 'globalization',
         'max_step', 'globalization_fallback', 'uphill_detection',
         'near_singular_step', 'condition_threshold' and
-        'residual_tolerance' of the previous loop
+        'residual_tolerance' (or 'residual_tolerance_history', the tolerance
+        of each solve, see '_residual_tolerance_history') of the previous
+        loop
         (see 'restart_from'), with which the replay steps to and updates with
         its solves if it recorded no 'Globalization.dat'. Otherwise the
         replay takes each solve's methods from that table. The
@@ -2283,9 +2341,26 @@ def control_id(
     # A restart may lower the residual tolerance (see 'restart_control_id'):
     # the replayed solves are accepted and end the loop as with the previous
     # loop's tolerance, and only the new one ends the restarted loop
-    previous_residual_tolerance = restart_previous_options.get(
-        "residual_tolerance", residual_tolerance
+    residual_tolerance_history = restart_previous_options.get(
+        "residual_tolerance_history",
+        [
+            (
+                0,
+                restart_previous_options.get(
+                    "residual_tolerance", residual_tolerance
+                ),
+            )
+        ],
     )
+
+    def previous_residual_tolerance(solve):
+        """Tolerance with which the previous loop ran the 'solve'"""
+        return [
+            tolerance
+            for first_solve, tolerance in residual_tolerance_history
+            if first_solve <= solve
+        ][-1]
+
     # Spins that set the excision radii in place of the background spins, if
     # given (passed to every 'generate_id' and 'id_parameters')
     excision_spins = {
@@ -3593,7 +3668,8 @@ def control_id(
                 if (
                     replaying(solve)
                     and not converged
-                    and np.max(np.abs(trial_F)) < previous_residual_tolerance
+                    and np.max(np.abs(trial_F))
+                    < previous_residual_tolerance(solve)
                 ):
                     raise ValueError(
                         f"The previous control loop ended at solve {solve}, a"
@@ -3855,12 +3931,13 @@ def control_id(
             # accepted there (and ended it)
             meets_tolerance = converged or (
                 replaying(solve)
-                and np.max(np.abs(trial_F)) < previous_residual_tolerance
+                and np.max(np.abs(trial_F)) < previous_residual_tolerance(solve)
             )
             if meets_tolerance and not converged:
                 logger.info(
                     f"Solve {solve} met the previous loop's residual tolerance"
-                    f" {previous_residual_tolerance:e}, not the restart's"
+                    f" {previous_residual_tolerance(solve):e}, not the"
+                    " restart's"
                     f" {residual_tolerance:e}: the control loop continues."
                 )
             if meets_tolerance or method == "none":
