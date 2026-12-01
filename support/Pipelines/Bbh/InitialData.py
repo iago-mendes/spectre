@@ -157,10 +157,23 @@ def id_parameters(
             if max(np.linalg.norm(chi_A), np.linalg.norm(chi_B)) > 0.9
             else 0.93
         )
+        # Above spin ~0.9995 the factor alone would excise inside the inner
+        # horizon, so the excision is at least halfway between r_- and r_+
+        r_minus_A = conformal_mass_a * (
+            1.0 - np.sqrt(1 - np.dot(chi_A_excision, chi_A_excision))
+        )
+        r_minus_B = conformal_mass_b * (
+            1.0 - np.sqrt(1 - np.dot(chi_B_excision, chi_B_excision))
+        )
+        excision_radius_a = max(
+            excision_factor * r_plus_A, 0.5 * (r_plus_A + r_minus_A)
+        )
+        excision_radius_b = max(
+            excision_factor * r_plus_B, 0.5 * (r_plus_B + r_minus_B)
+        )
     else:
-        excision_factor = 1.0
-    excision_radius_a = excision_factor * r_plus_A
-    excision_radius_b = excision_factor * r_plus_B
+        excision_radius_a = r_plus_A
+        excision_radius_b = r_plus_B
     # Falloff widths of superposition
     L1_dist_A = L1_distance(conformal_mass_a, conformal_mass_b, separation)
     L1_dist_B = separation - L1_dist_A

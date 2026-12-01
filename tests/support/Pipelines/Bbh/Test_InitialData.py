@@ -185,6 +185,16 @@ class TestInitialData(unittest.TestCase):
         self.assertEqual(
             decoupled_b["ExcisionRadiusRight"], default["ExcisionRadiusRight"]
         )
+        # Near extremality 0.97 r_+ < r_-, so the excision is halfway between
+        # r_- and r_+, which is Mbar
+        r_plus = 0.6 * (1.0 + np.sqrt(1.0 - 0.9999**2))
+        r_minus = 0.6 * (1.0 - np.sqrt(1.0 - 0.9999**2))
+        self.assertLess(0.97 * r_plus, r_minus)
+        near_extremal = id_parameters(
+            **options, conformal_spin_a=[0.0, 0.0, 0.9999]
+        )
+        self.assertAlmostEqual(near_extremal["ExcisionRadiusRight"], 0.6)
+        self.assertGreater(near_extremal["ExcisionRadiusRight"], r_minus)
 
     def test_small_separation(self):
         mass_ratio = 1.0e4
