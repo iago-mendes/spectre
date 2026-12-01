@@ -2838,8 +2838,10 @@ class TestRestartControlId(unittest.TestCase):
     def test_restart_options(self):
         id_dir, calls, _ = self.run_control("Uninterrupted")
         # Options that would change the replayed iterations can't change
-        with self.assertRaisesRegex(ValueError, "can't change the options"):
+        with self.assertRaisesRegex(ValueError, "can only lower"):
             self.restart(id_dir, "Tolerance", residual_tolerance=1.0e-3)
+        with self.assertRaisesRegex(ValueError, "can't change the options"):
+            self.restart(id_dir, "Delay", control_delay=1)
         with self.assertRaisesRegex(ValueError, "maximum number of iterations"):
             self.restart(
                 id_dir, "MaxIterations", restart_iteration=3, max_iterations=3
@@ -3036,6 +3038,48 @@ class TestRestartControlId(unittest.TestCase):
         for name in ["Residuals.dat", "FreeData.dat", "Jacobian.dat"]:
             npt.assert_array_equal(
                 restart_tables[name][:4], read_control_params(id_dir)[name][:4]
+            )
+
+    def test_restart_with_lower_tolerance(self):
+        # A loop that converged continues from its last solve with a lower
+        # tolerance exactly as a loop that ran with the lower tolerance from
+        # the start (whose solve there met the acceptance anyway)
+        for globalization in ["none", "trust_region"]:
+            reference_dir, reference_calls, reference_last_run_dir = (
+                self.run_control(
+                    f"Reference_{globalization}",
+                    control_globalization=globalization,
+                )
+            )
+            loose_dir, loose_calls, _ = self.run_control(
+                f"Loose_{globalization}",
+                control_globalization=globalization,
+                control_residual_tolerance=1.0e-4,
+            )
+            # The loose loop converged before the reference
+            self.assertLess(len(loose_calls), len(reference_calls))
+            self.assertEqual(
+                without_globs(loose_calls),
+                without_globs(reference_calls[: len(loose_calls)]),
+            )
+            restart_dir, restart_calls, restart_last_run_dir = self.restart(
+                loose_dir,
+                f"Restart_{globalization}",
+                residual_tolerance=1.0e-8,
+            )
+            self.assertEqual(
+                without_globs(restart_calls),
+                without_globs(reference_calls[len(loose_calls) :]),
+            )
+            self.assertSameControlParams(restart_dir, reference_dir)
+            self.assertEqual(
+                Path(restart_last_run_dir).name,
+                Path(reference_last_run_dir).name,
+            )
+            record = yaml.safe_load((restart_dir / "Restart.yaml").read_text())
+            self.assertEqual(
+                record["changed_options"],
+                {"control_residual_tolerance": dict(old=1.0e-4, new=1.0e-8)},
             )
 
     def test_restart_with_finite_differences(self):

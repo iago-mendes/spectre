@@ -1320,6 +1320,8 @@ def _control_runs(
 RESTART_OPTIONS = {
     "step_size_constraints": "control_step_size_constraints",
     "max_iterations": "control_max_iterations",
+    # Lower only (see 'restart_control_id')
+    "residual_tolerance": "control_residual_tolerance",
     "final_convergence_test_tolerance": "final_convergence_test_tolerance",
     "final_convergence_test_max_polynomial_order": (
         "final_convergence_test_max_polynomial_order"
@@ -1476,6 +1478,7 @@ def _restart_control_options(
     defaults = dict(
         step_size_constraints=list(DEFAULT_STEP_SIZE_CONSTRAINTS),
         max_iterations=DEFAULT_MAX_ITERATIONS,
+        residual_tolerance=DEFAULT_RESIDUAL_TOLERANCE,
         final_convergence_test_tolerance=None,
         final_convergence_test_max_polynomial_order=None,
         broyden_update=DEFAULT_BROYDEN_UPDATE,
@@ -1613,11 +1616,15 @@ def restart_control_id(
 
     Options that act only after the restart iteration can be changed (the
     'overrides', see 'RESTART_OPTIONS'): 'step_size_constraints',
-    'max_iterations', 'final_convergence_test_tolerance',
+    'max_iterations', 'residual_tolerance', 'final_convergence_test_tolerance',
     'final_convergence_test_max_polynomial_order', 'broyden_update',
     'globalization', 'max_step', 'globalization_fallback',
     'uphill_detection', 'near_singular_step' and 'condition_threshold'. The
-    restart refuses if the new
+    'residual_tolerance' can only be lowered, e.g. to continue a loop that
+    converged: the replay accepts and ends on the solves as the previous loop
+    did with its tolerance, and only a solve that meets the new tolerance
+    ends the restarted loop (see 'restart_previous_options' in
+    'control_id'). The restart refuses if the new
     step-size constraints would have changed a replayed iteration (e.g., a
     constraint that binds on a replayed step), and names it. The new
     'broyden_update', 'globalization' and 'max_step' act on the solves after
@@ -1693,6 +1700,14 @@ def restart_control_id(
             " would end the control loop"
             f" in the replayed iterations (up to {restart_iteration})."
         )
+    if "control_residual_tolerance" in changed and (
+        changed["control_residual_tolerance"]["new"]
+        > changed["control_residual_tolerance"]["old"]
+    ):
+        raise ValueError(
+            "A restart can only lower the residual tolerance: a higher one"
+            " could end the control loop in the replayed iterations."
+        )
     for key, values in changed.items():
         logger.info(
             f"Restart changes '{key}' from {values['old']} to {values['new']}."
@@ -1709,6 +1724,7 @@ def restart_control_id(
         ("uphill_detection", False),
         ("near_singular_step", DEFAULT_NEAR_SINGULAR_STEP),
         ("condition_threshold", None),
+        ("residual_tolerance", DEFAULT_RESIDUAL_TOLERANCE),
     ]:
         key = RESTART_OPTIONS[option]
         previous_options[option] = (
@@ -1738,6 +1754,7 @@ def restart_control_id(
                 f"--{option.replace('_', '-')}={overrides[option]}"
                 for option in [
                     "max_iterations",
+                    "residual_tolerance",
                     "final_convergence_test_tolerance",
                     "final_convergence_test_max_polynomial_order",
                     "broyden_update",
@@ -2215,7 +2232,8 @@ def control_id(
         pipeline's)
       restart_previous_options: The 'broyden_update', 'globalization',
         'max_step', 'globalization_fallback', 'uphill_detection',
-        'near_singular_step' and 'condition_threshold' of the previous loop
+        'near_singular_step', 'condition_threshold' and
+        'residual_tolerance' of the previous loop
         (see 'restart_from'), with which the replay steps to and updates with
         its solves if it recorded no 'Globalization.dat'. Otherwise the
         replay takes each solve's methods from that table. The
@@ -2262,6 +2280,12 @@ def control_id(
     )
     if restart_previous_options is None:
         restart_previous_options = {}
+    # A restart may lower the residual tolerance (see 'restart_control_id'):
+    # the replayed solves are accepted and end the loop as with the previous
+    # loop's tolerance, and only the new one ends the restarted loop
+    previous_residual_tolerance = restart_previous_options.get(
+        "residual_tolerance", residual_tolerance
+    )
     # Spins that set the excision radii in place of the background spins, if
     # given (passed to every 'generate_id' and 'id_parameters')
     excision_spins = {
@@ -3566,6 +3590,17 @@ def control_id(
                     scaled_Delta_u[j]
                 )
                 converged = np.max(np.abs(trial_F)) < residual_tolerance
+                if (
+                    replaying(solve)
+                    and not converged
+                    and np.max(np.abs(trial_F)) < previous_residual_tolerance
+                ):
+                    raise ValueError(
+                        f"The previous control loop ended at solve {solve}, a"
+                        " finite-difference solve that met its residual"
+                        " tolerance. A restart with a lower tolerance can't"
+                        " continue from there."
+                    )
                 logger.info(
                     f"Control iteration {iteration}, solve {solve}:"
                     f" finite-difference column {j} (scaled step"
@@ -3816,7 +3851,19 @@ def control_id(
                 else -np.inf
             )
             converged = np.max(np.abs(trial_F)) < residual_tolerance
-            if converged or method == "none":
+            # A replayed solve that met the previous loop's tolerance was
+            # accepted there (and ended it)
+            meets_tolerance = converged or (
+                replaying(solve)
+                and np.max(np.abs(trial_F)) < previous_residual_tolerance
+            )
+            if meets_tolerance and not converged:
+                logger.info(
+                    f"Solve {solve} met the previous loop's residual tolerance"
+                    f" {previous_residual_tolerance:e}, not the restart's"
+                    f" {residual_tolerance:e}: the control loop continues."
+                )
+            if meets_tolerance or method == "none":
                 accepted = True
             elif method == "line_search":
                 # Sufficient decrease (Armijo)
@@ -4021,6 +4068,14 @@ def _restart_cli_scheduler_defaults():
     "--max-iterations",
     type=click.IntRange(1, None),
     help="Maximum number of control iterations, instead of the previous's.",
+)
+@click.option(
+    "--residual-tolerance",
+    type=click.FloatRange(0.0, None, min_open=True),
+    help=(
+        "Residual tolerance of the control loop, instead of the previous's."
+        " Lower only, e.g. to continue a loop that converged."
+    ),
 )
 @click.option(
     "--final-convergence-test-tolerance",
