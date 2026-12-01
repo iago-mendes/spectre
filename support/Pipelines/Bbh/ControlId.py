@@ -944,6 +944,7 @@ def _convergence_test(
     max_polynomial_order: Optional[int] = None,
     numeric_initial_guess: bool = False,
     elliptic_absolute_residual: Optional[float] = None,
+    elliptic_max_iterations: Optional[int] = None,
     reuse_solves: bool = False,
     dry_run: bool = False,
     excision_spins: Optional[Dict] = None,
@@ -1113,6 +1114,7 @@ def _convergence_test(
                     negative_expansion_bc=negative_expansion_bc,
                     numeric_initial_guess_in_tests=numeric_initial_guess,
                     elliptic_absolute_residual=elliptic_absolute_residual,
+                    elliptic_max_iterations=elliptic_max_iterations,
                     initial_guess_file_glob=initial_guess_file_glob,
                     redirect_output=True,
                     **(excision_spins or {}),
@@ -1496,6 +1498,7 @@ def _restart_control_options(
         "numeric_initial_guess": "numeric_initial_guess",
         "numeric_initial_guess_in_tests": "numeric_initial_guess_in_tests",
         "elliptic_absolute_residual": "elliptic_absolute_residual",
+        "elliptic_max_iterations": "elliptic_max_iterations",
         "numeric_initial_guess_max_excision_move": (
             "numeric_initial_guess_max_excision_move"
         ),
@@ -1973,6 +1976,7 @@ def control_id(
     numeric_initial_guess: bool = False,
     numeric_initial_guess_in_tests: bool = False,
     elliptic_absolute_residual: Optional[float] = None,
+    elliptic_max_iterations: Optional[int] = None,
     numeric_initial_guess_max_excision_move: Optional[float] = None,
     numeric_initial_guess_fallback: bool = False,
     numeric_initial_guess_max_control_residual: Optional[float] = None,
@@ -2222,6 +2226,9 @@ def control_id(
         solver's Newton iterations stop in every solve of the control loop and
         the convergence tests (the linear solver's is ten times smaller).
         (Default: None, i.e., the input file template's)
+      elliptic_max_iterations: Maximum number of the elliptic solver's Newton
+        iterations in every solve of the control loop and the convergence
+        tests. (Default: None, i.e., the input file template's, 40)
       numeric_initial_guess_max_excision_move: With 'numeric_initial_guess',
         start a solve from the previous solution only if the step of the free
         data makes the new domain reach less deep than this fraction of the
@@ -2690,6 +2697,7 @@ def control_id(
                         numeric_initial_guess=numeric_initial_guess,
                         numeric_initial_guess_in_tests=guess_in_tests,
                         elliptic_absolute_residual=elliptic_absolute_residual,
+                        elliptic_max_iterations=elliptic_max_iterations,
                         initial_guess_file_glob=initial_guess_file_glob,
                         **excision_spins,
                         **(
@@ -2871,6 +2879,7 @@ def control_id(
             output_filename=output_filename,
             numeric_initial_guess=numeric_initial_guess_in_tests,
             elliptic_absolute_residual=elliptic_absolute_residual,
+            elliptic_max_iterations=elliptic_max_iterations,
             # A restart of a loop that died in this test (before any control
             # run) reuses the solves that finished, and a dry run stops at the
             # first solve that it would run
@@ -3438,6 +3447,7 @@ def control_id(
             max_polynomial_order=final_convergence_test_max_polynomial_order,
             numeric_initial_guess=numeric_initial_guess_in_tests,
             elliptic_absolute_residual=elliptic_absolute_residual,
+            elliptic_max_iterations=elliptic_max_iterations,
             reuse_solves=restart_from is not None,
             excision_spins=excision_spins,
         )

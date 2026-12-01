@@ -79,6 +79,7 @@ def postprocess_id(
     numeric_initial_guess: bool = False,
     numeric_initial_guess_in_tests: bool = False,
     elliptic_absolute_residual: Optional[float] = None,
+    elliptic_max_iterations: Optional[int] = None,
     numeric_initial_guess_max_excision_move: Optional[float] = None,
     numeric_initial_guess_fallback: bool = False,
     numeric_initial_guess_max_control_residual: Optional[float] = None,
@@ -184,6 +185,8 @@ def postprocess_id(
       elliptic_absolute_residual: Absolute residual at which the elliptic
         solver's Newton iterations stop in every later solve. (Default: the
         input file template's)
+      elliptic_max_iterations: Maximum number of the elliptic solver's Newton
+        iterations in every later solve. (Default: the input file template's)
       numeric_initial_guess_max_excision_move: Start a control solve from the
         previous solution only if the excisions move by less than this fraction
         of their radii. See ControlId.py. (Default: None, no threshold)
@@ -302,6 +305,7 @@ def postprocess_id(
             numeric_initial_guess=numeric_initial_guess,
             numeric_initial_guess_in_tests=numeric_initial_guess_in_tests,
             elliptic_absolute_residual=elliptic_absolute_residual,
+            elliptic_max_iterations=elliptic_max_iterations,
             numeric_initial_guess_max_excision_move=(
                 numeric_initial_guess_max_excision_move
             ),
@@ -426,6 +430,15 @@ def postprocess_id(
         " stop in every later solve."
     ),
     show_default="the input file template's, 1e-8",
+)
+@click.option(
+    "--elliptic-max-iterations",
+    type=click.IntRange(1, None),
+    help=(
+        "Maximum number of the elliptic solver's Newton iterations in every"
+        " later solve."
+    ),
+    show_default="the input file template's, 40",
 )
 @click.option(
     "--require-converged-solve/--allow-unconverged-solve",
