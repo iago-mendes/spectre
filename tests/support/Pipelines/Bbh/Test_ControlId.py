@@ -2225,7 +2225,13 @@ class TestConformalSpinControl(unittest.TestCase):
                 error = stop
         tables = {
             table: _read_dat(id_dir / "ControlParams.h5", table)
-            for table in ["FreeData", "Residuals", "Jacobian", "Globalization"]
+            for table in [
+                "FreeData",
+                "Residuals",
+                "Jacobian",
+                "Globalization",
+                "ControlScales",
+            ]
         }
         with spectre_h5.H5File(
             str(id_dir / "ControlParams.h5"), "r"
@@ -2274,6 +2280,47 @@ class TestConformalSpinControl(unittest.TestCase):
             self.run_control(
                 "none", globalization="none", control_conformal_spin_a=True
             )
+
+    def test_rescaled_background_spin(self):
+        # The measured column of s without the rescaling, in the scale 1
+        unscaled, _ = self.run_control(
+            "unscaled", max_iterations=2, control_conformal_spin_a=True
+        )
+        self.assertEqual(len(unscaled["ControlScales"]), 1)
+        column_norm = np.linalg.norm(
+            unscaled["Jacobian"][1].reshape(8, 9)[:, -1]
+        )
+        self.assertGreater(column_norm, 0.0)
+        tables, error = self.run_control(
+            "scaled",
+            max_iterations=60,
+            control_conformal_spin_a=True,
+            scale_conformal_spin_a=True,
+        )
+        self.assertIsNone(error)
+        self.assertLess(np.max(np.abs(tables["Residuals"][-1])), 1.0e-8)
+        # The same probe, then a second row of scales: only the background
+        # spin's changed, to 1 / (its column's norm in the scale 1)
+        npt.assert_allclose(tables["FreeData"][:2], unscaled["FreeData"][:2])
+        scales = tables["ControlScales"]
+        self.assertEqual(len(scales), 2)
+        npt.assert_array_equal(scales[1, :8], scales[0, :8])
+        npt.assert_array_equal(scales[1, 9:], scales[0, 9:])
+        self.assertEqual(scales[0, 8], 1.0)
+        self.assertAlmostEqual(scales[1, 8] * column_norm, 1.0, places=12)
+        # The Jacobian after the probe has a column of norm 1 for s
+        self.assertAlmostEqual(
+            np.linalg.norm(tables["Jacobian"][1].reshape(8, 9)[:, -1]),
+            1.0,
+            places=12,
+        )
+        self.assertGreater(
+            tables["FreeData"][-1, -1], CEILING_TARGET_SPIN + CEILING_GAP
+        )
+
+    def test_rescaling_needs_the_control(self):
+        with self.assertRaisesRegex(AssertionError, "control_conformal_spin_a"):
+            self.run_control("noscale", scale_conformal_spin_a=True)
 
 
 class TestEllipticSolveConvergence(unittest.TestCase):

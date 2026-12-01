@@ -1902,6 +1902,7 @@ def control_id(
     near_singular_step: NearSingularStep = DEFAULT_NEAR_SINGULAR_STEP,
     condition_threshold: Optional[float] = None,
     control_conformal_spin_a: bool = False,
+    scale_conformal_spin_a: bool = False,
     run_convergence_tests: bool = False,
     convergence_test_tolerance: float = DEFAULT_CONVERGENCE_TEST_TOLERANCE,
     initial_convergence_test_max_polynomial_order: Optional[int] = None,
@@ -2140,6 +2141,14 @@ def control_id(
         step-size constraint keeps s <= MAX_CONFORMAL_SPIN. Needs a
         'globalization' and control of 'DimensionlessSpinA'; a loop with
         this option can't be restarted yet. (Default: False)
+      scale_conformal_spin_a: With 'control_conformal_spin_a', rescale the
+        background spin s once its column is measured (after the first solve
+        of the loop): its scale becomes the old one divided by the norm of
+        its scaled column, so that the column has norm 1. The minimum-norm
+        step then shares a step between s and the other free data by their
+        effect on the residuals rather than by the fixed scale 1. The new
+        scales are a second row of 'ControlScales.dat', in force from that
+        row of 'Jacobian.dat' on. (Default: False)
       run_convergence_tests: Run resolution convergence tests. A test before
         the control loop selects the polynomial order for the control loop,
         and a test after the control loop checks that it was appropriate. The
@@ -2288,6 +2297,10 @@ def control_id(
             "A control loop with 'control_conformal_spin_a' can't be"
             " restarted yet."
         )
+    assert control_conformal_spin_a or not scale_conformal_spin_a, (
+        "The rescaling of the background spin, 'scale_conformal_spin_a',"
+        " needs 'control_conformal_spin_a'."
+    )
     resolved_condition_threshold = (
         DEFAULT_CONDITION_THRESHOLD
         if condition_threshold is None
@@ -3247,6 +3260,29 @@ def control_id(
             )
             dat_file.append(J.flatten())
 
+    def rescale_conformal_spin():
+        """Give the background spin of black hole A the scale for which its
+        measured column of the scaled Jacobian has norm 1 (see
+        'scale_conformal_spin_a'), and record the new scales"""
+        column_norm = np.linalg.norm(J[:, -1])
+        if not column_norm > 0.0:
+            logger.warning(
+                "The measured column of the background spin is zero: keeping"
+                " its scale."
+            )
+            return
+        u_scale[-1] /= column_norm
+        J[:, -1] /= column_norm
+        logger.info(
+            "Rescaled the background spin of black hole A by 1 /"
+            f" {column_norm:e}: its scale is now {u_scale[-1]:e}."
+        )
+        with spectre_h5.H5File(output_filename, "a") as output_file:
+            dat_file = output_file.try_insert_dat(
+                "ControlScales", free_data_legend + residual_legend, 0
+            )
+            dat_file.append(np.concatenate([u_scale, f_scale]))
+
     def record_step(alpha, binding, alphas, step_size_row):
         """Write the row of 'StepSizeConstraints.dat' of the next solve, and
         stop if the constraints allow no step"""
@@ -3731,6 +3767,12 @@ def control_id(
                     # its radius)
                     for j, column in probe_columns.items():
                         J[:, j] = column
+                    if (
+                        scale_conformal_spin_a
+                        and iteration == 1
+                        and len(u) - 1 in probe_columns
+                    ):
+                        rescale_conformal_spin()
                     probe_columns.clear()
                     trust_radius = None
                     reset_before_step = True
