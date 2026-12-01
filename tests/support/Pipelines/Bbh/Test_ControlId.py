@@ -716,6 +716,25 @@ class TestControlId(unittest.TestCase):
                     call.kwargs["elliptic_max_iterations"], expected
                 )
 
+    def test_isolated_horizon_lapse(self):
+        # Every solve of the test gets the lapse option, off by default
+        for kwargs, expected in (
+            ({}, False),
+            (dict(isolated_horizon_lapse=True), True),
+        ):
+            _, _, generate_id = self.run_convergence_test(
+                polynomial_order=6,
+                mode="final",
+                control_params=["MassA"],
+                tolerance=1.0e-4,
+                **kwargs,
+            )
+            self.assertEqual(self.solved_orders(generate_id), [4, 5, 7, 8])
+            for call in generate_id.mock_calls:
+                self.assertEqual(
+                    call.kwargs["isolated_horizon_lapse"], expected
+                )
+
 
 # Solver output, one entry per line
 def newton_log(*lines):

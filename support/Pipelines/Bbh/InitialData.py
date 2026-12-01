@@ -316,6 +316,7 @@ def generate_id(
     numeric_initial_guess_in_tests: bool = False,
     elliptic_absolute_residual: Optional[float] = None,
     elliptic_max_iterations: Optional[int] = None,
+    isolated_horizon_lapse: bool = False,
     numeric_initial_guess_max_control_residual: Optional[float] = None,
     numeric_initial_guess_max_excision_move: Optional[float] = None,
     numeric_initial_guess_fallback: bool = False,
@@ -401,6 +402,10 @@ def generate_id(
       elliptic_max_iterations: Maximum number of the elliptic solver's Newton
         iterations, in every solve of the control loop and of the convergence
         tests. (default: None, i.e., the input file template's, 40)
+      isolated_horizon_lapse: Set the excision lapse condition of both holes to
+        each hole's isolated Kerr lapse instead of the superposed background
+        lapse, in every solve of the control loop and the convergence tests.
+        (default: False, the superposed lapse)
       numeric_initial_guess_max_control_residual: With 'numeric_initial_guess',
         start a solve of the control loop from the previous solution only if
         the control residual of the previous solve is below this value,
@@ -621,6 +626,7 @@ def generate_id(
         numeric_initial_guess_in_tests=numeric_initial_guess_in_tests,
         elliptic_absolute_residual=elliptic_absolute_residual,
         elliptic_max_iterations=elliptic_max_iterations,
+        isolated_horizon_lapse=isolated_horizon_lapse,
         numeric_initial_guess_max_control_residual=(
             numeric_initial_guess_max_control_residual
         ),
@@ -843,6 +849,15 @@ def generate_id(
         " The linear solver's is set ten times smaller."
     ),
     show_default="the input file template's, 1e-8",
+)
+@click.option(
+    "--isolated-horizon-lapse",
+    is_flag=True,
+    help=(
+        "Set the excision lapse condition of both holes to each hole's"
+        " isolated Kerr lapse instead of the superposed background lapse,"
+        " in every solve of the control loop and the convergence tests."
+    ),
 )
 @click.option(
     "--elliptic-max-iterations",

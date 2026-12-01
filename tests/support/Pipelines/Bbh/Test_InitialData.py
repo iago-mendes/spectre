@@ -582,6 +582,59 @@ class TestInitialData(unittest.TestCase):
             read_max_iterations(self.test_dir / "Higher"), (80, 80)
         )
 
+    def test_isolated_horizon_lapse(self):
+        target_params = {
+            "MassA": 0.6,
+            "MassB": 0.4,
+            "DimensionlessSpinA": [0.0, 0.0, 0.0],
+            "DimensionlessSpinB": [0.0, 0.0, 0.0],
+        }
+        common_kwargs = dict(
+            separation=20.0,
+            orbital_angular_velocity=0.01,
+            radial_expansion_velocity=-1.0e-5,
+            polynomial_order=5,
+            control=True,
+            executable=str(self.bin_dir / "SolveXcts"),
+            scheduler=None,
+            submit=False,
+        )
+
+        def read_lapse(run_dir):
+            input_file_path = run_dir / "0000_InitialData/InitialData.yaml"
+            lapse_lines = [
+                line.strip()
+                for line in input_file_path.read_text().splitlines()
+                if line.strip().startswith("Lapse:")
+            ]
+            with open(input_file_path, "r") as open_input_file:
+                metadata, _ = yaml.safe_load_all(open_input_file)
+            return (
+                metadata["Next"]["With"].get("isolated_horizon_lapse"),
+                lapse_lines,
+            )
+
+        # By default the superposed background lapse, not passed on
+        generate_id(
+            target_params, run_dir=self.test_dir / "Default", **common_kwargs
+        )
+        self.assertEqual(
+            read_lapse(self.test_dir / "Default"),
+            (None, ["Lapse: *background", "Lapse: *background"]),
+        )
+        # The option sets each hole's own Kerr lapse and passes it on to the
+        # control loop
+        generate_id(
+            target_params,
+            run_dir=self.test_dir / "Isolated",
+            isolated_horizon_lapse=True,
+            **common_kwargs,
+        )
+        self.assertEqual(
+            read_lapse(self.test_dir / "Isolated"),
+            (True, ["Lapse: *kerr_right", "Lapse: *kerr_left"]),
+        )
+
     def test_numeric_initial_guess_options(self):
         common_args = [
             "--mass-ratio",
