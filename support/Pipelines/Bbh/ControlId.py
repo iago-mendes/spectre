@@ -1351,6 +1351,11 @@ RESTART_OPTIONS = {
     "uphill_detection": "control_uphill_detection",
     "near_singular_step": "control_near_singular_step",
     "condition_threshold": "control_condition_threshold",
+    # Acts on the seeding of the solves after the restart iteration only (the
+    # replayed solves aren't solved again)
+    "numeric_initial_guess_max_control_residual": (
+        "numeric_initial_guess_max_control_residual"
+    ),
 }
 # Options that the input file template renders itself when 'generate_id' gets
 # them, so a restart passes them to 'generate_id' instead of adding them to
@@ -1363,6 +1368,7 @@ RESTART_OPTIONS_IN_TEMPLATE = {
     "control_uphill_detection",
     "control_near_singular_step",
     "control_condition_threshold",
+    "numeric_initial_guess_max_control_residual",
 }
 # The line of the input file template after which a restart records the
 # options it changed
@@ -1556,6 +1562,7 @@ def _restart_control_options(
         uphill_detection=False,
         near_singular_step=DEFAULT_NEAR_SINGULAR_STEP,
         condition_threshold=None,
+        numeric_initial_guess_max_control_residual=None,
     )
     changed = {}
     for option, value in overrides.items():
@@ -1693,7 +1700,10 @@ def restart_control_id(
     'max_iterations', 'residual_tolerance', 'final_convergence_test_tolerance',
     'final_convergence_test_max_polynomial_order', 'broyden_update',
     'globalization', 'max_step', 'globalization_fallback',
-    'uphill_detection', 'near_singular_step' and 'condition_threshold'. The
+    'uphill_detection', 'near_singular_step', 'condition_threshold' and
+    'numeric_initial_guess_max_control_residual' (e.g., to start the new
+    solves from the previous solution where the previous loop's threshold
+    started them from the background). The
     'residual_tolerance' can only be lowered, e.g. to continue a loop that
     converged: the replay accepts and ends on the solves as the previous loop
     did with its tolerance, and only a solve that meets the new tolerance
@@ -1842,6 +1852,7 @@ def restart_control_id(
                     "globalization_fallback",
                     "near_singular_step",
                     "condition_threshold",
+                    "numeric_initial_guess_max_control_residual",
                 ]
                 if option in overrides
             ]
@@ -2749,6 +2760,9 @@ def control_id(
                         elliptic_absolute_residual=elliptic_absolute_residual,
                         elliptic_max_iterations=elliptic_max_iterations,
                         isolated_horizon_lapse=isolated_horizon_lapse,
+                        numeric_initial_guess_max_control_residual=(
+                            numeric_initial_guess_max_control_residual
+                        ),
                         initial_guess_file_glob=initial_guess_file_glob,
                         **excision_spins,
                         **(
@@ -4385,6 +4399,15 @@ def _restart_cli_scheduler_defaults():
         "Condition number of the scaled Jacobian above which the"
         " near-singular safeguard acts after the restart, instead of the"
         " previous loop's."
+    ),
+)
+@click.option(
+    "--numeric-initial-guess-max-control-residual",
+    type=click.FloatRange(0.0, None, min_open=True),
+    help=(
+        "Start a solve after the restart from the previous solution only if"
+        " the control residual of the previous solve is below this value,"
+        " instead of the previous loop's threshold."
     ),
 )
 @click.option(

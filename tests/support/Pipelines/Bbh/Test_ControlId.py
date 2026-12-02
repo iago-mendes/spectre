@@ -2972,6 +2972,40 @@ class TestRestartControlId(unittest.TestCase):
         record = yaml.safe_load((restart_dir / "Restart.yaml").read_text())
         self.assertEqual(record["changed_options"], {})
 
+    def test_restart_with_higher_seeding_threshold(self):
+        # A loop whose threshold started a solve from the background, restarted
+        # before that solve with a higher threshold, starts it from the
+        # previous solution instead
+        id_dir, calls, _ = self.run_control("Uninterrupted")
+        restart_iteration = next(
+            i for i in range(1, len(calls)) if calls[i]["glob"] is None
+        )
+        restart_dir, restart_calls, _ = self.restart(
+            id_dir,
+            "HigherThreshold",
+            restart_iteration=restart_iteration,
+            numeric_initial_guess_max_control_residual=1.0e3,
+        )
+        self.assertIsNotNone(restart_calls[0]["glob"])
+        record = yaml.safe_load((restart_dir / "Restart.yaml").read_text())
+        self.assertEqual(
+            record["changed_options"],
+            {
+                "numeric_initial_guess_max_control_residual": dict(
+                    old=1.0e-3, new=1.0e3
+                )
+            },
+        )
+        # The replayed solves are the previous loop's
+        npt.assert_array_equal(
+            read_control_params(restart_dir)["Residuals.dat"][
+                : restart_iteration + 1
+            ],
+            read_control_params(id_dir)["Residuals.dat"][
+                : restart_iteration + 1
+            ],
+        )
+
     def test_scheduled_restart(self):
         id_dir, calls, last_run_dir = self.run_control("Uninterrupted")
         submit_script_template = self.test_dir / "Template.sh"
