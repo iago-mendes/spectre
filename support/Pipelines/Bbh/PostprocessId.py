@@ -63,6 +63,7 @@ def postprocess_id(
         DEFAULT_GLOBALIZATION_FALLBACK
     ),
     control_uphill_detection: bool = False,
+    control_trust_region_internal_doubling: bool = False,
     control_near_singular_step: NearSingularStep = DEFAULT_NEAR_SINGULAR_STEP,
     control_condition_threshold: Optional[float] = None,
     excision_spin_a: Optional[Sequence[float]] = None,
@@ -150,6 +151,10 @@ def postprocess_id(
         See ControlId.py for details. (Default: 'reset')
       control_uphill_detection: Go to that fallback as soon as two rejected
         solves show an uphill direction. See ControlId.py. (Default: False)
+      control_trust_region_internal_doubling: With the 'trust_region', try
+        twice the radius with the same model after a step that the model
+        predicted well (Dennis & Schnabel's internal doubling). See
+        ControlId.py. (Default: False)
       control_near_singular_step: Safeguard of the globalization's Newton
         step when the scaled Jacobian is nearly singular, 'none',
         'levenberg_marquardt' or 'truncated_svd'. See ControlId.py.
@@ -294,6 +299,9 @@ def postprocess_id(
             max_step=control_max_step,
             globalization_fallback=control_globalization_fallback,
             uphill_detection=control_uphill_detection,
+            trust_region_internal_doubling=(
+                control_trust_region_internal_doubling
+            ),
             near_singular_step=control_near_singular_step,
             condition_threshold=control_condition_threshold,
             excision_spin_a=excision_spin_a,

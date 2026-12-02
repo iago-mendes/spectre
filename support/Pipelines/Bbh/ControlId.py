@@ -91,6 +91,13 @@ TRUST_REGION_SHRINK_RATIO = 0.25
 TRUST_REGION_SHRINK_FACTOR = 0.25
 TRUST_REGION_GROW_RATIO = 0.75
 TRUST_REGION_GROW_FACTOR = 2.0
+# Internal doubling of the trust region (option 'trust_region_internal_doubling';
+# Dennis & Schnabel, Algorithm A6.4.5 TRUSTREGUP, book p. 341, step 9c.3): an
+# accepted step whose actual reduction of f agrees with the model's within this
+# relative error is kept while the same model is tried at twice the radius
+TRUST_REGION_DOUBLING_AGREEMENT = 0.1
+# ... if the radius is at most this fraction of the largest step
+TRUST_REGION_DOUBLING_MAX_RADIUS_FRACTION = 0.99
 # Default longest step in scaled free data, as Numerical Recipes' 'newt':
 # this factor times max(|u|, number of free data)
 DEFAULT_MAX_STEP_FACTOR = 100.0
@@ -181,6 +188,13 @@ GLOBALIZATION_LEGEND = [
     "Regularized",
     "Mu",
     "Rank",
+    # Appended later: the internal doubling of the trust region (option
+    # 'trust_region_internal_doubling'). 0: none, 1: an accepted step kept
+    # while the same model is tried at twice the radius (the first one of the
+    # iteration, or a trial at a doubled radius that replaced the kept step),
+    # 2: the last trial at a doubled radius (accepted: it is the iterate;
+    # rejected: the kept step before it is the iterate)
+    "InternalDoubling",
 ]
 # Columns of 'Globalization.dat' before the finite-difference fallback
 LEGACY_GLOBALIZATION_COLUMNS = 16
@@ -1486,6 +1500,9 @@ def _restart_control_options(
         "control_max_step": "max_step",
         "control_globalization_fallback": "globalization_fallback",
         "control_uphill_detection": "uphill_detection",
+        "control_trust_region_internal_doubling": (
+            "trust_region_internal_doubling"
+        ),
         "control_near_singular_step": "near_singular_step",
         "control_condition_threshold": "condition_threshold",
         "run_convergence_tests": "run_convergence_tests",
@@ -1969,6 +1986,7 @@ def control_id(
         DEFAULT_GLOBALIZATION_FALLBACK
     ),
     uphill_detection: bool = False,
+    trust_region_internal_doubling: bool = False,
     near_singular_step: NearSingularStep = DEFAULT_NEAR_SINGULAR_STEP,
     condition_threshold: Optional[float] = None,
     run_convergence_tests: bool = False,
@@ -2139,7 +2157,9 @@ def control_id(
           step if rho < 1/4, or twice Delta (at most 'max_step') if rho > 3/4
           and the step reached Delta. The first Delta is the length of the
           first Newton step, or twice the last accepted step if that is
-          shorter (e.g., in a restart), and at most 'max_step'.
+          shorter (e.g., in a restart), and at most 'max_step'. With
+          'trust_region_internal_doubling', an accepted step also tries a
+          longer one first (see there).
         Both globalizations reject at most GLOBALIZATION_MAX_TRIALS (4) solves
         along a direction (line search) or from a Jacobian (trust region),
         and stop at a line-search alpha below LINE_SEARCH_MIN_ALPHA (0.01), at
@@ -2172,6 +2192,23 @@ def control_id(
         step lengths (which must be >= 1.5): f rises linearly with the step,
         i.e., the direction is uphill, rather than quadratically, as after an
         overshoot. Shrinking the step can't help then. (Default: False)
+      trust_region_internal_doubling: The internal doubling of Dennis &
+        Schnabel's trust region (Algorithm A6.4.5 TRUSTREGUP, book p. 341,
+        step 9c.3, and its step 9a, p. 340): when a trial is accepted, its
+        radius was not decreased in this iteration, the step is not the full
+        Newton step, the radius is at most 0.99 'max_step', and the model
+        predicted the reduction of f within a relative error of 0.1 (or f
+        fell faster than the initial slope, a sign of negative curvature),
+        the step is kept and the same model (the same Jacobian) is tried at
+        twice the radius (at most 'max_step') in the same iteration, which
+        costs a solve but no Jacobian update. If the longer step lowers f
+        further and is accepted, it replaces the kept one, and may double
+        again; otherwise the kept step becomes the iterate and the radius is
+        halved back. Such solves are marked in the 'InternalDoubling' column
+        of 'Globalization.dat'. Without it, the radius grows only once per
+        iteration, so a radius that collapsed takes as many iterations to
+        recover as doublings it needs. Needs the 'trust_region'.
+        (Default: False)
       near_singular_step: Safeguard of a globalization's Newton step when the
         scaled Jacobian of the controlled rows is nearly singular, i.e., when
         its condition number exceeds the 'condition_threshold' (see
@@ -2346,6 +2383,9 @@ def control_id(
     assert (
         condition_threshold is None or condition_threshold > 1.0
     ), "The 'condition_threshold' must be > 1."
+    assert not trust_region_internal_doubling or (
+        globalization == "trust_region"
+    ), "The 'trust_region_internal_doubling' needs the 'trust_region'."
     resolved_condition_threshold = (
         DEFAULT_CONDITION_THRESHOLD
         if condition_threshold is None
@@ -2400,6 +2440,8 @@ def control_id(
         )
     if uphill_detection:
         globalization_options["control_uphill_detection"] = True
+    if trust_region_internal_doubling:
+        globalization_options["control_trust_region_internal_doubling"] = True
     if near_singular_step != DEFAULT_NEAR_SINGULAR_STEP:
         globalization_options["control_near_singular_step"] = near_singular_step
     if condition_threshold is not None:
@@ -3522,6 +3564,11 @@ def control_id(
         # step), and the columns measured so far
         probes = []
         probe_columns = {}
+        # Internal doubling of the trust region: whether a trial of this
+        # iteration was rejected (the radius was decreased), and the accepted
+        # step kept while the same model is tried at twice the radius
+        radius_decreased = False
+        kept_step = None
 
         def fallback(method, fallback_method, reason, reference_step):
             """When a globalization finds no acceptable step from the current
@@ -3735,6 +3782,7 @@ def control_id(
                         0.0,
                         np.nan,
                         np.nan,
+                        0.0,
                     ]
                 )
                 pending_jacobian_row = True
@@ -3982,8 +4030,64 @@ def control_id(
                     trust_radius = min(
                         TRUST_REGION_GROW_FACTOR * trust_radius, largest_step
                     )
+            # Internal doubling of the trust region (Dennis & Schnabel,
+            # Algorithm A6.4.5, steps 9a and 9c.3)
+            internal_doubling = 0.0
+            restore_kept_step = False
+            if kept_step is not None:
+                # A trial at the doubled radius: it replaces the kept step if
+                # it is accepted and lowers f further (step 9a)
+                internal_doubling = 2.0
+                if not meets_tolerance and (
+                    not accepted or f_after >= kept_step["f_after"]
+                ):
+                    accepted = False
+                    restore_kept_step = True
+                    trust_radius = 0.5 * radius
+            actual_reduction = f_after - f_before
+            if (
+                trust_region_internal_doubling
+                and method == "trust_region"
+                and accepted
+                and not meets_tolerance
+                and not radius_decreased
+                and not is_newton_step
+                and radius
+                <= TRUST_REGION_DOUBLING_MAX_RADIUS_FRACTION * largest_step
+                and solve < max_iterations
+                and (
+                    abs((f_model - f_before) - actual_reduction)
+                    <= TRUST_REGION_DOUBLING_AGREEMENT * abs(actual_reduction)
+                    or actual_reduction <= slope
+                )
+            ):
+                # Keep the step and try the same model at twice the radius
+                # (step 9c.3)
+                internal_doubling = 1.0
+                kept_step = dict(
+                    Delta_u=Delta_u.copy(),
+                    scaled_Delta_u=scaled_Delta_u.copy(),
+                    trial_F=trial_F.copy(),
+                    f_after=f_after,
+                    predicted_change=predicted_change.copy(),
+                    jacobian_of_step=jacobian_of_step,
+                    update=update,
+                    run_dir=control_run_dir,
+                    free_data=dict(solve_free_data),
+                    control_residual=solve_control_residual,
+                )
+                trust_radius = min(2.0 * radius, largest_step)
+            elif internal_doubling == 2.0:
+                kept_step_of_trial = kept_step
+                kept_step = None
+            if (
+                method == "trust_region"
+                and not accepted
+                and not (restore_kept_step)
+            ):
+                radius_decreased = True
             uphill = False
-            if not accepted and method != "none":
+            if not accepted and method != "none" and not restore_kept_step:
                 direction_rejected.append((scaled_Delta_u, f_after - f_before))
                 uphill = detect_uphill and uphill_direction()
             if method != "none" or update != "paper":
@@ -4003,7 +4107,17 @@ def control_id(
                     )
                     + f", f = {f_before:e} -> {f_after:e} (model {f_model:e},"
                     f" rho = {rho:g}): "
-                    + ("accepted." if accepted else "rejected.")
+                    + ("accepted" if accepted else "rejected")
+                    + (
+                        "; kept while the same model tries twice the radius."
+                        if internal_doubling == 1.0
+                        else (
+                            "; the step kept before the doubling is the"
+                            " iterate."
+                            if restore_kept_step
+                            else "."
+                        )
+                    )
                 )
                 record_globalization(
                     [
@@ -4037,8 +4151,29 @@ def control_id(
                         float(near_singular["regularized"]),
                         near_singular["mu"],
                         near_singular["rank"],
+                        internal_doubling,
                     ]
                 )
+
+            if internal_doubling == 1.0:
+                # The next trial steps from the same free data with the same
+                # model at the doubled radius
+                pending_jacobian_row = True
+                continue
+            if restore_kept_step:
+                # The kept step is the iterate (its solve's run and measured
+                # residuals)
+                Delta_u = kept_step_of_trial["Delta_u"]
+                scaled_Delta_u = kept_step_of_trial["scaled_Delta_u"]
+                trial_F = kept_step_of_trial["trial_F"]
+                predicted_change = kept_step_of_trial["predicted_change"]
+                jacobian_of_step = kept_step_of_trial["jacobian_of_step"]
+                update = kept_step_of_trial["update"]
+                control_run_dir = kept_step_of_trial["run_dir"]
+                solve_free_data.clear()
+                solve_free_data.update(kept_step_of_trial["free_data"])
+                solve_control_residual = kept_step_of_trial["control_residual"]
+                accepted = True
 
             if accepted:
                 u += Delta_u

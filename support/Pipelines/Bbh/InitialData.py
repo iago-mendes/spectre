@@ -325,6 +325,7 @@ def generate_id(
     control_max_step: Optional[float] = None,
     control_globalization_fallback: str = "reset",
     control_uphill_detection: bool = False,
+    control_trust_region_internal_doubling: bool = False,
     control_near_singular_step: str = "none",
     control_condition_threshold: Optional[float] = None,
     initial_guess_file_glob: Optional[str] = None,
@@ -435,6 +436,10 @@ def generate_id(
       control_uphill_detection: Go to that fallback as soon as two rejected
         solves show an uphill direction. See 'support.Pipelines.Bbh.ControlId'.
         (default: False)
+      control_trust_region_internal_doubling: With the 'trust_region', try
+        twice the radius with the same model after a step that the model
+        predicted well (Dennis & Schnabel's internal doubling). See
+        'support.Pipelines.Bbh.ControlId'. (default: False)
       control_near_singular_step: Safeguard of the globalization's Newton
         step when the scaled Jacobian is nearly singular, 'none',
         'levenberg_marquardt' or 'truncated_svd'. See
@@ -639,6 +644,9 @@ def generate_id(
         control_max_step=control_max_step,
         control_globalization_fallback=control_globalization_fallback,
         control_uphill_detection=control_uphill_detection,
+        control_trust_region_internal_doubling=(
+            control_trust_region_internal_doubling
+        ),
         control_near_singular_step=control_near_singular_step,
         control_condition_threshold=control_condition_threshold,
         initial_guess_file_glob=initial_guess_file_glob,
@@ -948,6 +956,15 @@ def generate_id(
     help=(
         "Go to the globalization's fallback as soon as two rejected solves"
         " show an uphill direction."
+    ),
+)
+@click.option(
+    "--control-trust-region-internal-doubling",
+    is_flag=True,
+    help=(
+        "With the trust region, try twice the radius with the same model after"
+        " a step that the model predicted well (Dennis & Schnabel's internal"
+        " doubling)."
     ),
 )
 @click.option(

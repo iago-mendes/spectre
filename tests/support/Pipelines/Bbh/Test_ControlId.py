@@ -2084,6 +2084,81 @@ class TestGlobalization(unittest.TestCase):
                 near_singular_step="truncated_svd",
             )
 
+    def test_trust_region_internal_doubling(self):
+        # The doubling needs the trust region (checked before any solve)
+        with self.assertRaisesRegex(AssertionError, "needs the 'trust_region'"):
+            control_id(
+                id_input_file_path=self.test_dir / "InitialData.yaml",
+                control_params=SEEDING_CONTROL_PARAMS,
+                globalization="line_search",
+                trust_region_internal_doubling=True,
+            )
+        plain = self.run_control("plain", globalization="trust_region")
+        self.assertTrue(
+            np.all(column(plain["Globalization"], "InternalDoubling") == 0.0)
+        )
+        tables = self.run_control(
+            "doubled",
+            globalization="trust_region",
+            trust_region_internal_doubling=True,
+        )
+        residuals, rows = tables["Residuals"], tables["Globalization"]
+        num_solves = len(residuals) - 1
+        self.assertLess(np.max(np.abs(residuals[-1])), 1.0e-8)
+        self.assertEqual(
+            Path(self.last_run_dir).name, f"{num_solves:04d}_InitialData"
+        )
+        doubling = column(rows, "InternalDoubling")
+        accepted = column(rows, "Accepted") == 1.0
+        kept = np.flatnonzero(doubling == 1.0)
+        self.assertGreater(len(kept), 0)
+        for row in kept:
+            # A kept step was accepted, and the next solve of the same
+            # iteration tries the same model at twice its radius
+            self.assertTrue(accepted[row])
+            self.assertEqual(
+                column(rows, "Iteration")[row + 1],
+                column(rows, "Iteration")[row],
+            )
+            self.assertEqual(
+                column(rows, "Trial")[row + 1], column(rows, "Trial")[row] + 1
+            )
+            npt.assert_allclose(
+                column(rows, "TrustRadius")[row + 1],
+                2.0 * column(rows, "TrustRadius")[row],
+            )
+            self.assertEqual(
+                column(rows, "FBefore")[row + 1], column(rows, "FBefore")[row]
+            )
+            # A kept solve doesn't update the Jacobian (its row of
+            # 'Jacobian.dat' is the one after the solve)
+            solve = int(column(rows, "Solve")[row])
+            npt.assert_array_equal(
+                tables["Jacobian"][solve], tables["Jacobian"][solve - 1]
+            )
+        # In this loop the last doubling overshoots: the kept step becomes the
+        # iterate, and the radius goes back to its own
+        restored = np.flatnonzero((doubling == 2.0) & ~accepted)
+        self.assertGreater(len(restored), 0)
+        for row in restored:
+            self.assertEqual(doubling[row - 1], 1.0)
+            self.assertEqual(
+                column(rows, "Iteration")[row + 1],
+                column(rows, "Iteration")[row] + 1,
+            )
+            self.assertEqual(
+                column(rows, "FBefore")[row + 1],
+                column(rows, "FAfter")[row - 1],
+            )
+            npt.assert_allclose(
+                column(rows, "TrustRadius")[row + 1],
+                0.5 * column(rows, "TrustRadius")[row],
+            )
+        # Every row is a trial of the trust region; the rows of the other
+        # iterations are as without the doubling
+        npt.assert_array_equal(column(rows, "Solve"), range(1, num_solves + 1))
+        self.assertTrue(np.all(np.isin(doubling, [0.0, 1.0, 2.0])))
+
     def test_max_step(self):
         # The line search shortens the Newton step to the 'max_step'
         max_step = 0.05
@@ -2546,6 +2621,9 @@ class TestRestartControlId(unittest.TestCase):
                     ),
                     uphill_detection=next_with.get(
                         "control_uphill_detection", False
+                    ),
+                    trust_region_internal_doubling=next_with.get(
+                        "control_trust_region_internal_doubling", False
                     ),
                     near_singular_step=next_with.get(
                         "control_near_singular_step", "none"
@@ -3077,6 +3155,34 @@ class TestRestartControlId(unittest.TestCase):
         for name in ["Residuals.dat", "FreeData.dat", "Jacobian.dat"]:
             npt.assert_array_equal(
                 restart_tables[name][:4], read_control_params(id_dir)[name][:4]
+            )
+
+    def test_restart_with_internal_doubling(self):
+        # A loop with the trust region's internal doubling, restarted from
+        # every solve (kept steps, doubled trials and the restored one
+        # included), reproduces itself
+        mock_restart_measured_params.mass = saturating_mass
+        id_dir, calls, last_run_dir = self.run_control(
+            "Uninterrupted",
+            initial_conformal_mass=SATURATING_INITIAL_CONFORMAL_MASS,
+            control_globalization="trust_region",
+            control_trust_region_internal_doubling=True,
+        )
+        rows = read_control_params(id_dir)["Globalization.dat"]
+        self.assertGreater(np.sum(column(rows, "InternalDoubling") > 0.0), 0)
+        for restart_iteration in range(len(calls)):
+            restart_dir, restart_calls, restart_last_run_dir = self.restart(
+                id_dir,
+                f"Restart{restart_iteration}",
+                restart_iteration=restart_iteration,
+            )
+            self.assertEqual(
+                without_globs(restart_calls),
+                without_globs(calls[restart_iteration:]),
+            )
+            self.assertSameControlParams(restart_dir, id_dir)
+            self.assertEqual(
+                Path(restart_last_run_dir).name, Path(last_run_dir).name
             )
 
     def test_restart_with_lower_tolerance(self):

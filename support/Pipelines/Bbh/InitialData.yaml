@@ -78,6 +78,9 @@ Next:
 {% if control_uphill_detection | default(False) %}
     control_uphill_detection: True
 {% endif %}
+{% if control_trust_region_internal_doubling | default(False) %}
+    control_trust_region_internal_doubling: True
+{% endif %}
 {% if control_near_singular_step | default("none") != "none" %}
     control_near_singular_step: {{ control_near_singular_step }}
 {% endif %}
