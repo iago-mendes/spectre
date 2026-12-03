@@ -2853,6 +2853,54 @@ class TestRestartControlId(unittest.TestCase):
             Path(last_run_dir).name, Path(reference_last_run_dir).name
         )
 
+    def test_loop_steps_from_selected_order(self):
+        # The truncation error of MassA falls with P, so the convergence test
+        # before the control loop selects a P above that of solve 0. The loop
+        # steps from the test's solve at that P: the f of its first step is
+        # that of the residual at the selected P, not at the P of solve 0.
+        mock_restart_measured_params.order_error = 1.0e3
+        reference_dir, calls, last_run_dir = self.run_control(
+            "Reference",
+            run_convergence_tests=True,
+            control_globalization="line_search",
+        )
+        self.assertIsNotNone(last_run_dir)
+        tables = read_control_params(reference_dir)
+        selected = tables["SelectedOrderResidual.dat"]
+        self.assertEqual(selected.shape, (1, 1 + 2 + 3 * 3))
+        P = int(selected[0, 0])
+        self.assertEqual(P, 8)
+        control_calls = [
+            call for call in calls if call["name"].endswith("_InitialData")
+        ]
+        self.assertTrue(all(call["P"] == P for call in control_calls))
+        # Residuals at the two orders, at the free data of solve 0
+        residual_at_P = selected[0, 1:]
+        residual_of_solve_0 = tables["Residuals.dat"][0]
+        npt.assert_allclose(
+            residual_at_P[0] - residual_of_solve_0[0],
+            1.0e3 * (10.0**-P - 10.0**-6),
+        )
+        npt.assert_allclose(residual_at_P[1:], residual_of_solve_0[1:])
+        # The f of the first step is that of the residual at the selected P
+        # over the rows whose control is not delayed (not the center of mass)
+        residual_scales = tables["ControlScales.dat"][0, -len(residual_at_P) :]
+        active = np.arange(len(residual_at_P)) < 2 + 3 + 3
+        f = lambda residual: 0.5 * np.sum(
+            (residual / residual_scales)[active] ** 2
+        )
+        f_before = tables["Globalization.dat"][0, 9]
+        npt.assert_allclose(f_before, f(residual_at_P))
+        self.assertNotAlmostEqual(f_before, f(residual_of_solve_0))
+        # A restart replays the same steps
+        restart_dir, restart_calls, restart_last_run_dir = self.restart(
+            reference_dir, "Restart", restart_iteration=2
+        )
+        self.assertSameControlParams(restart_dir, reference_dir)
+        self.assertEqual(
+            Path(restart_last_run_dir).name, Path(last_run_dir).name
+        )
+
     def test_restart_with_constraint_that_did_not_bind(self):
         # The center of mass that the control aims for needs the larger black
         # hole at negative x, so the step that starts the control of the

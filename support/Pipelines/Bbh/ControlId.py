@@ -2643,6 +2643,22 @@ def control_id(
         previous_free_data.update(solve_free_data)
         previous_control_residual = solve_control_residual
 
+    def residual_of_run(run_dir):
+        """Residual of the physical parameters measured in the run 'run_dir'"""
+        measured_params = _measured_params(run_dir, control_params)
+        residual = np.array([])
+        for key in control_params:
+            target = target_params[key]
+            assert target is not None, (
+                f"Attempting to control parameter '{key}' but no target value"
+                " is provided."
+            )
+            if key in ScalarQuantities:
+                residual = np.append(residual, [measured_params[key] - target])
+            else:
+                residual = np.append(residual, measured_params[key] - target)
+        return residual
+
     # Function to be minimized
     def Residual(u):
         nonlocal solve
@@ -2849,21 +2865,7 @@ def control_id(
             solve_free_data.clear()
             solve_free_data.update(free_data)
 
-        # Get measured physical parameters
-        measured_params = _measured_params(control_run_dir, control_params)
-
-        # Compute residual of physical parameters
-        residual = np.array([])
-        for key in control_params:
-            target = target_params[key]
-            assert target is not None, (
-                f"Attempting to control parameter '{key}' but no target value"
-                " is provided."
-            )
-            if key in ScalarQuantities:
-                residual = np.append(residual, [measured_params[key] - target])
-            else:
-                residual = np.append(residual, measured_params[key] - target)
+        residual = residual_of_run(control_run_dir)
         solve_control_residual = float(np.max(np.abs(residual)))
         logger.info(f"Control Residual = {solve_control_residual:e}")
         if replaying(solve):
@@ -2925,6 +2927,7 @@ def control_id(
             break
 
     # Select the polynomial order for the control loop
+    solve_0_polynomial_order = polynomial_order
     if restarted_polynomial_order is not None:
         polynomial_order = restarted_polynomial_order
     elif run_convergence_tests:
@@ -2953,6 +2956,47 @@ def control_id(
             dry_run=restart_dry_run,
             excision_spins=excision_spins,
         )
+
+    # The control loop runs at the selected polynomial order. If it differs
+    # from that of solve 0, the residuals of the two orders differ by the
+    # truncation error at the same free data, and a globalization would
+    # compare the f of its trials with that of solve 0 across that difference
+    # (a loop whose source had converged the controlled residuals at the order
+    # of solve 0 can then find no step that decreases f). So the loop steps
+    # from the solve of the initial convergence test at the selected order,
+    # which has the free data of solve 0. Its residual is recorded in
+    # 'SelectedOrderResidual.dat'. A restart does so only if the previous loop
+    # did (loops before this change didn't), so that it replays the same steps.
+    selected_order_run_dir = (
+        id_dir / "ConvergenceTest" / "Initial" / f"P{polynomial_order:02d}"
+    )
+    step_from_selected_order = (
+        run_convergence_tests
+        and polynomial_order != solve_0_polynomial_order
+        and selected_order_run_dir.exists()
+    )
+    if step_from_selected_order and restart_from is not None:
+        with h5py.File(restart_from / "ControlParams.h5", "r") as source:
+            step_from_selected_order = "SelectedOrderResidual.dat" in source
+    if step_from_selected_order:
+        control_run_dir = str(selected_order_run_dir.resolve())
+        F = residual_of_run(control_run_dir)
+        F_measured = F.copy()
+        solve_control_residual = float(np.max(np.abs(F)))
+        accept_solve()
+        logger.info(
+            f"The control loop steps from the solve at P={polynomial_order}"
+            f" of the initial convergence test ('{control_run_dir}'), which"
+            f" has the free data of solve 0 (P={solve_0_polynomial_order}):"
+            f" Control Residual = {solve_control_residual:e}."
+        )
+        with spectre_h5.H5File(output_filename, "a") as output_file:
+            dat_file = output_file.try_insert_dat(
+                "SelectedOrderResidual",
+                ["PolynomialOrder"] + residual_legend,
+                0,
+            )
+            dat_file.append(np.concatenate([[polynomial_order], F]))
 
     # Prepare map between parameters and their indices so that we can specify
     # Jacobian terms below
