@@ -21,6 +21,7 @@ spectre_target_headers(
   CommonVariables.hpp
   CommonVariables.tpp
   KerrSchildTeukolsky.hpp
+  MonopoleGuess.hpp
   )
 
 target_link_libraries(

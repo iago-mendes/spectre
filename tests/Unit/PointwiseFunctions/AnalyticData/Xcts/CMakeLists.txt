@@ -6,6 +6,7 @@ set(LIBRARY "Test_XctsAnalyticData")
 set(LIBRARY_SOURCES
   Test_Binary.cpp
   Test_KerrSchildTeukolsky.cpp
+  Test_MonopoleGuess.cpp
   )
 
 add_test_library(${LIBRARY} "${LIBRARY_SOURCES}")

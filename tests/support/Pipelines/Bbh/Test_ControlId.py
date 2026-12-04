@@ -735,6 +735,23 @@ class TestControlId(unittest.TestCase):
                     call.kwargs["isolated_horizon_lapse"], expected
                 )
 
+    def test_monopole_guess(self):
+        # Every solve of the test gets the guess option, off by default
+        for kwargs, expected in (
+            ({}, False),
+            (dict(monopole_guess=True), True),
+        ):
+            _, _, generate_id = self.run_convergence_test(
+                polynomial_order=6,
+                mode="final",
+                control_params=["MassA"],
+                tolerance=1.0e-4,
+                **kwargs,
+            )
+            self.assertEqual(self.solved_orders(generate_id), [4, 5, 7, 8])
+            for call in generate_id.mock_calls:
+                self.assertEqual(call.kwargs["monopole_guess"], expected)
+
 
 # Solver output, one entry per line
 def newton_log(*lines):

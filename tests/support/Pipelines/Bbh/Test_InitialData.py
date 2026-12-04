@@ -635,6 +635,71 @@ class TestInitialData(unittest.TestCase):
             (True, ["Lapse: *kerr_right", "Lapse: *kerr_left"]),
         )
 
+    def test_monopole_guess(self):
+        target_params = {
+            "MassA": 0.6,
+            "MassB": 0.4,
+            "DimensionlessSpinA": [0.0, 0.0, 0.0],
+            "DimensionlessSpinB": [0.0, 0.0, 0.0],
+        }
+        common_kwargs = dict(
+            separation=20.0,
+            orbital_angular_velocity=0.01,
+            radial_expansion_velocity=-1.0e-5,
+            polynomial_order=5,
+            control=True,
+            executable=str(self.bin_dir / "SolveXcts"),
+            scheduler=None,
+            submit=False,
+        )
+
+        def read_guess(run_dir):
+            input_file_path = run_dir / "0000_InitialData/InitialData.yaml"
+            with open(input_file_path, "r") as open_input_file:
+                metadata, input_file = yaml.safe_load_all(open_input_file)
+            return (
+                metadata["Next"]["With"].get("monopole_guess"),
+                input_file["Background"],
+                input_file["InitialGuess"],
+            )
+
+        # By default the background, not passed on
+        generate_id(
+            target_params, run_dir=self.test_dir / "Default", **common_kwargs
+        )
+        passed_on, background, guess = read_guess(self.test_dir / "Default")
+        self.assertIsNone(passed_on)
+        self.assertEqual(guess, background)
+        # The option adds the monopoles of the target masses (left: B, right:
+        # A) to the background and passes it on to the control loop
+        generate_id(
+            target_params,
+            run_dir=self.test_dir / "Monopole",
+            monopole_guess=True,
+            **common_kwargs,
+        )
+        passed_on, background, guess = read_guess(self.test_dir / "Monopole")
+        self.assertTrue(passed_on)
+        self.assertEqual(
+            guess,
+            {
+                "MonopoleGuess": {
+                    "Superposition": background,
+                    "Masses": [0.4, 0.6],
+                }
+            },
+        )
+        # A previous solution as initial guess takes precedence
+        generate_id(
+            target_params,
+            run_dir=self.test_dir / "FromFile",
+            monopole_guess=True,
+            initial_guess_file_glob="Previous/BbhVolume*.h5",
+            **common_kwargs,
+        )
+        _, _, guess = read_guess(self.test_dir / "FromFile")
+        self.assertEqual(list(guess), ["NumericData"])
+
     def test_numeric_initial_guess_options(self):
         common_args = [
             "--mass-ratio",

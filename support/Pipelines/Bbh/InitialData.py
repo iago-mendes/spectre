@@ -317,6 +317,7 @@ def generate_id(
     elliptic_absolute_residual: Optional[float] = None,
     elliptic_max_iterations: Optional[int] = None,
     isolated_horizon_lapse: bool = False,
+    monopole_guess: bool = False,
     numeric_initial_guess_max_control_residual: Optional[float] = None,
     numeric_initial_guess_max_excision_move: Optional[float] = None,
     numeric_initial_guess_fallback: bool = False,
@@ -407,6 +408,11 @@ def generate_id(
         each hole's isolated Kerr lapse instead of the superposed background
         lapse, in every solve of the control loop and the convergence tests.
         (default: False, the superposed lapse)
+      monopole_guess: Start every solve that does not start from a
+        previous solution from the superposed background plus the
+        monopoles M / 2r of the target masses that its windows remove
+        (SolveXcts' 'MonopoleGuess'), instead of the background alone.
+        (default: False, the background)
       numeric_initial_guess_max_control_residual: With 'numeric_initial_guess',
         start a solve of the control loop from the previous solution only if
         the control residual of the previous solve is below this value,
@@ -632,6 +638,11 @@ def generate_id(
         elliptic_absolute_residual=elliptic_absolute_residual,
         elliptic_max_iterations=elliptic_max_iterations,
         isolated_horizon_lapse=isolated_horizon_lapse,
+        monopole_guess=monopole_guess,
+        # Masses of the monopole guess: the target masses, left (B) and
+        # right (A)
+        MonopoleMassLeft=target_params["MassB"],
+        MonopoleMassRight=target_params["MassA"],
         numeric_initial_guess_max_control_residual=(
             numeric_initial_guess_max_control_residual
         ),
@@ -865,6 +876,16 @@ def generate_id(
         "Set the excision lapse condition of both holes to each hole's"
         " isolated Kerr lapse instead of the superposed background lapse,"
         " in every solve of the control loop and the convergence tests."
+    ),
+)
+@click.option(
+    "--monopole-guess",
+    is_flag=True,
+    help=(
+        "Start every solve that does not start from a previous"
+        " solution from the superposed background plus the monopoles"
+        " M / 2r of the target masses that its windows remove,"
+        " instead of the background alone."
     ),
 )
 @click.option(
