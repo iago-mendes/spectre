@@ -2176,6 +2176,59 @@ class TestGlobalization(unittest.TestCase):
         npt.assert_array_equal(column(rows, "Solve"), range(1, num_solves + 1))
         self.assertTrue(np.all(np.isin(doubling, [0.0, 1.0, 2.0])))
 
+    def test_initial_finite_difference(self):
+        # The option needs a globalization (checked before any solve)
+        with self.assertRaisesRegex(AssertionError, "needs a 'globalization'"):
+            control_id(
+                id_input_file_path=self.test_dir / "InitialData.yaml",
+                control_params=SEEDING_CONTROL_PARAMS,
+                initial_finite_difference=True,
+            )
+        # MassA grows four times faster with its conformal mass than the
+        # initial Jacobian (the identity in the masses) says, so the first
+        # Newton step overshoots fourfold. The root is at conformal masses
+        # (0.35, 0.4) for the targets 0.5.
+        jacobian = np.array([[4.0, 0.0], [0.0, 1.0]])
+        offset = np.array([-0.9, 0.1])
+        linear_masses = lambda mass_a, mass_b: tuple(
+            offset + jacobian @ np.array([mass_a, mass_b])
+        )
+        for globalization in ["line_search", "trust_region"]:
+            kwargs = dict(
+                measured_masses=linear_masses,
+                initial_conformal_mass=0.3,
+                globalization=globalization,
+            )
+            plain = self.run_control(f"plain_{globalization}", **kwargs)
+            self.assertLess(np.max(np.abs(plain["Residuals"][-1])), 1.0e-8)
+            self.assertTrue(np.all(column(plain["Globalization"], "Kind") == 0))
+            tables = self.run_control(
+                f"initial_fd_{globalization}",
+                initial_finite_difference=True,
+                **kwargs,
+            )
+            rows = tables["Globalization"]
+            # Both masses dominate the first Newton step (0.2 and 0.1): one
+            # finite-difference solve each, in the first iteration, and the
+            # first step with the measured columns lands on the root
+            npt.assert_array_equal(column(rows, "Kind"), [1.0, 1.0, 0.0])
+            npt.assert_array_equal(column(rows, "Iteration"), 1.0)
+            npt.assert_allclose(
+                column(rows, "StepLength")[:2], FINITE_DIFFERENCE_STEP
+            )
+            npt.assert_array_equal(column(rows, "Accepted"), [0.0, 0.0, 1.0])
+            npt.assert_array_equal(column(rows, "JacobianReset")[2], 1.0)
+            self.assertLess(np.max(np.abs(tables["Residuals"][-1])), 1.0e-8)
+            num_free_data = tables["FreeData"].shape[1]
+            measured_jacobian = tables["Jacobian"][2].reshape(
+                num_free_data, num_free_data
+            )
+            npt.assert_allclose(
+                measured_jacobian[:2, :2], jacobian, atol=1.0e-9
+            )
+            npt.assert_allclose(tables["FreeData"][-1, :2], [0.35, 0.4])
+            self.assertLess(len(tables["Residuals"]), len(plain["Residuals"]))
+
     def test_max_step(self):
         # The line search shortens the Newton step to the 'max_step'
         max_step = 0.05
@@ -2641,6 +2694,9 @@ class TestRestartControlId(unittest.TestCase):
                     ),
                     trust_region_internal_doubling=next_with.get(
                         "control_trust_region_internal_doubling", False
+                    ),
+                    initial_finite_difference=next_with.get(
+                        "control_initial_finite_difference", False
                     ),
                     near_singular_step=next_with.get(
                         "control_near_singular_step", "none"
@@ -3269,6 +3325,36 @@ class TestRestartControlId(unittest.TestCase):
         )
         rows = read_control_params(id_dir)["Globalization.dat"]
         self.assertGreater(np.sum(column(rows, "InternalDoubling") > 0.0), 0)
+        for restart_iteration in range(len(calls)):
+            restart_dir, restart_calls, restart_last_run_dir = self.restart(
+                id_dir,
+                f"Restart{restart_iteration}",
+                restart_iteration=restart_iteration,
+            )
+            self.assertEqual(
+                without_globs(restart_calls),
+                without_globs(calls[restart_iteration:]),
+            )
+            self.assertSameControlParams(restart_dir, id_dir)
+            self.assertEqual(
+                Path(restart_last_run_dir).name, Path(last_run_dir).name
+            )
+
+    def test_restart_with_initial_finite_difference(self):
+        # A loop that measured columns of its initial Jacobian, restarted from
+        # every solve (the finite-difference solves included), reproduces
+        # itself
+        mock_restart_measured_params.mass = saturating_mass
+        id_dir, calls, last_run_dir = self.run_control(
+            "Uninterrupted",
+            initial_conformal_mass=SATURATING_INITIAL_CONFORMAL_MASS,
+            control_globalization="line_search",
+            control_initial_finite_difference=True,
+        )
+        rows = read_control_params(id_dir)["Globalization.dat"]
+        kind = column(rows, "Kind")
+        self.assertGreater(np.sum(kind == 1.0), 0)
+        self.assertTrue(np.all(column(rows, "Iteration")[kind == 1.0] == 1.0))
         for restart_iteration in range(len(calls)):
             restart_dir, restart_calls, restart_last_run_dir = self.restart(
                 id_dir,

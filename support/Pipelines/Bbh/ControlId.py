@@ -1511,6 +1511,7 @@ def _restart_control_options(
         "control_trust_region_internal_doubling": (
             "trust_region_internal_doubling"
         ),
+        "control_initial_finite_difference": "initial_finite_difference",
         "control_near_singular_step": "near_singular_step",
         "control_condition_threshold": "condition_threshold",
         "run_convergence_tests": "run_convergence_tests",
@@ -2001,6 +2002,7 @@ def control_id(
     ),
     uphill_detection: bool = False,
     trust_region_internal_doubling: bool = False,
+    initial_finite_difference: bool = False,
     near_singular_step: NearSingularStep = DEFAULT_NEAR_SINGULAR_STEP,
     condition_threshold: Optional[float] = None,
     run_convergence_tests: bool = False,
@@ -2224,6 +2226,16 @@ def control_id(
         iteration, so a radius that collapsed takes as many iterations to
         recover as doublings it needs. Needs the 'trust_region'.
         (Default: False)
+      initial_finite_difference: Before the first step of the loop, recompute
+        the columns of the initial Jacobian that dominate its Newton step by
+        finite differences, as the 'finite_difference' fallback does for a
+        rejected step (same columns, step and records, 'Kind' 1 in
+        'Globalization.dat'), and step with the measured columns. The
+        initial approximation leaves out how the solution responds to the
+        free data, e.g., that near-extremal masses grow several times faster
+        with the conformal mass than the identity says, so its first step can
+        overshoot. Costs up to 6 solves at the first iteration, which keeps
+        its fallback. Needs a 'globalization'. (Default: False)
       near_singular_step: Safeguard of a globalization's Newton step when the
         scaled Jacobian of the controlled rows is nearly singular, i.e., when
         its condition number exceeds the 'condition_threshold' (see
@@ -2406,6 +2418,9 @@ def control_id(
     assert not trust_region_internal_doubling or (
         globalization == "trust_region"
     ), "The 'trust_region_internal_doubling' needs the 'trust_region'."
+    assert not initial_finite_difference or (
+        globalization != "none"
+    ), "The 'initial_finite_difference' needs a 'globalization'."
     resolved_condition_threshold = (
         DEFAULT_CONDITION_THRESHOLD
         if condition_threshold is None
@@ -2462,6 +2477,8 @@ def control_id(
         globalization_options["control_uphill_detection"] = True
     if trust_region_internal_doubling:
         globalization_options["control_trust_region_internal_doubling"] = True
+    if initial_finite_difference:
+        globalization_options["control_initial_finite_difference"] = True
     if near_singular_step != DEFAULT_NEAR_SINGULAR_STEP:
         globalization_options["control_near_singular_step"] = near_singular_step
     if condition_threshold is not None:
@@ -3640,6 +3657,36 @@ def control_id(
         radius_decreased = False
         kept_step = None
 
+        def queue_finite_difference_columns(reference_step):
+            """Queues a finite-difference solve for each column of the
+            Jacobian of the free data that dominates the scaled
+            'reference_step' (see 'globalization_fallback' in 'control_id').
+            Returns the columns."""
+            magnitudes = np.where(active, np.abs(reference_step), 0.0)
+            columns = [
+                int(j)
+                for j in np.argsort(-magnitudes, kind="stable")
+                if magnitudes[j] > 0.0
+                and magnitudes[j]
+                >= FINITE_DIFFERENCE_COLUMN_FRACTION * np.max(magnitudes)
+            ][:FINITE_DIFFERENCE_MAX_COLUMNS]
+            for j in columns:
+                # Along the reference step, unless a step-size constraint
+                # forbids it
+                step = FINITE_DIFFERENCE_STEP * (
+                    -1.0 if reference_step[j] < 0.0 else 1.0
+                )
+                unit_step = np.zeros(len(u))
+                unit_step[j] = step * u_scale[j]
+                alphas = step_size_alphas(u, unit_step)
+                if any(
+                    alphas[constraint] < 1.0
+                    for constraint in step_size_constraints
+                ):
+                    step = -step
+                probes.append((j, step))
+            return columns
+
         def fallback(method, fallback_method, reason, reference_step):
             """When a globalization finds no acceptable step from the current
             free data: reset the Jacobian or recompute some of its columns by
@@ -3680,30 +3727,7 @@ def control_id(
             direction_trials = 0
             direction_rejected = []
             if fallback_method == "finite_difference":
-                # The free data that dominates the rejected step
-                magnitudes = np.where(active, np.abs(reference_step), 0.0)
-                columns = [
-                    int(j)
-                    for j in np.argsort(-magnitudes, kind="stable")
-                    if magnitudes[j] > 0.0
-                    and magnitudes[j]
-                    >= FINITE_DIFFERENCE_COLUMN_FRACTION * np.max(magnitudes)
-                ][:FINITE_DIFFERENCE_MAX_COLUMNS]
-                for j in columns:
-                    # Along the rejected step, unless a step-size constraint
-                    # forbids it
-                    step = FINITE_DIFFERENCE_STEP * (
-                        -1.0 if reference_step[j] < 0.0 else 1.0
-                    )
-                    unit_step = np.zeros(len(u))
-                    unit_step[j] = step * u_scale[j]
-                    alphas = step_size_alphas(u, unit_step)
-                    if any(
-                        alphas[constraint] < 1.0
-                        for constraint in step_size_constraints
-                    ):
-                        step = -step
-                    probes.append((j, step))
+                columns = queue_finite_difference_columns(reference_step)
                 logger.warning(
                     f"The {method.replace('_', ' ')} found no acceptable step:"
                     f" {reason} Recomputing the columns {columns} of the"
@@ -3771,6 +3795,21 @@ def control_id(
                 and 1.0 / UPHILL_MAX_RATE_RATIO
                 <= rate_ratio
                 <= min(UPHILL_MAX_RATE_RATIO, np.sqrt(length_ratio))
+            )
+
+        if initial_finite_difference and iteration == 1:
+            # Measure the columns of the initial Jacobian that dominate its
+            # Newton step before taking the first step (see
+            # 'initial_finite_difference')
+            initial_newton_step = np.zeros(len(u))
+            initial_newton_step[active] = np.linalg.solve(
+                J[np.ix_(active, active)], -scaled_F[active]
+            )
+            columns = queue_finite_difference_columns(initial_newton_step)
+            logger.info(
+                "Recomputing the columns"
+                f" {columns} of the initial Jacobian by finite differences"
+                " before the first step, one solve each."
             )
 
         while True:

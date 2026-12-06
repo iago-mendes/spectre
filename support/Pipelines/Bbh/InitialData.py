@@ -327,6 +327,7 @@ def generate_id(
     control_globalization_fallback: str = "reset",
     control_uphill_detection: bool = False,
     control_trust_region_internal_doubling: bool = False,
+    control_initial_finite_difference: bool = False,
     control_near_singular_step: str = "none",
     control_condition_threshold: Optional[float] = None,
     initial_guess_file_glob: Optional[str] = None,
@@ -445,6 +446,10 @@ def generate_id(
       control_trust_region_internal_doubling: With the 'trust_region', try
         twice the radius with the same model after a step that the model
         predicted well (Dennis & Schnabel's internal doubling). See
+        'support.Pipelines.Bbh.ControlId'. (default: False)
+      control_initial_finite_difference: Before the first step of the control
+        loop, recompute the columns of the initial Jacobian that dominate its
+        Newton step by finite differences. See
         'support.Pipelines.Bbh.ControlId'. (default: False)
       control_near_singular_step: Safeguard of the globalization's Newton
         step when the scaled Jacobian is nearly singular, 'none',
@@ -658,6 +663,7 @@ def generate_id(
         control_trust_region_internal_doubling=(
             control_trust_region_internal_doubling
         ),
+        control_initial_finite_difference=control_initial_finite_difference,
         control_near_singular_step=control_near_singular_step,
         control_condition_threshold=control_condition_threshold,
         initial_guess_file_glob=initial_guess_file_glob,
@@ -986,6 +992,15 @@ def generate_id(
         "With the trust region, try twice the radius with the same model after"
         " a step that the model predicted well (Dennis & Schnabel's internal"
         " doubling)."
+    ),
+)
+@click.option(
+    "--control-initial-finite-difference",
+    is_flag=True,
+    help=(
+        "Before the first step of the control loop, recompute the columns of"
+        " the initial Jacobian that dominate its Newton step by finite"
+        " differences (one solve each)."
     ),
 )
 @click.option(
