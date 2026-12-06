@@ -53,7 +53,11 @@ using BlockLogicalCoords = std::optional<
 /// the first block (by block ID) that contains the point _within roundoff
 /// error_. Therefore, be advised to use the logical coordinates returned by
 /// this function, which are guaranteed to be in [-1, 1] and can be safely
-/// passed along to `element_logical_coordinates`.
+/// passed along to `element_logical_coordinates`. A point that no block
+/// contains within roundoff of its logical coordinates is still assigned to a
+/// block (the one with the smallest ID) if it lies within roundoff of the
+/// block in the frame of `x`: around small blocks far from the origin, roundoff
+/// in `x` is amplified by the inverse Jacobian of the block maps.
 ///
 /// \warning `block_logical_coordinates` with x in
 /// `::Frame::Distorted` ignores all `Block`s that lack a distorted

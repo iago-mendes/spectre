@@ -11,6 +11,7 @@
 #include <memory>
 #include <optional>
 #include <random>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -18,7 +19,10 @@
 #include "DataStructures/IdPair.hpp"
 #include "DataStructures/Index.hpp"
 #include "DataStructures/Tensor/Tensor.hpp"
+#include "Domain/Block.hpp"
 #include "Domain/BlockLogicalCoordinates.hpp"
+#include "Domain/CoordinateMaps/Distribution.hpp"
+#include "Domain/Creators/BinaryCompactObject.hpp"
 #include "Domain/Creators/DomainCreator.hpp"
 #include "Domain/Creators/Rectilinear.hpp"
 #include "Domain/Creators/Sphere.hpp"
@@ -38,6 +42,7 @@
 #include "NumericalAlgorithms/Spectral/LogicalCoordinates.hpp"
 #include "NumericalAlgorithms/Spectral/Mesh.hpp"
 #include "Utilities/Algorithm.hpp"
+#include "Utilities/EqualWithinRoundoff.hpp"
 #include "Utilities/Gsl.hpp"
 #include "Utilities/Literals.hpp"
 #include "Utilities/MakeArray.hpp"
@@ -957,6 +962,125 @@ void test_block_logical_coordinates_with_roundoff_error() {
   CHECK(get<0>(block_logical_coords[6]->data) < 1.0);
 }
 
+// Grid points on the faces of the small blocks around the small object of a
+// binary with a large mass ratio (here the domain of a q = 1000 binary black
+// hole). The object is far from the origin and small, so roundoff in the
+// inertial coordinates, of order epsilon * |x|, is amplified by the inverse
+// Jacobian of the block maps to logical coordinates outside [-1, 1] by more
+// than the snapping tolerance (up to ~1e-12). These points must still be
+// located, in a block that maps the returned logical coordinates back to the
+// point within roundoff.
+void test_small_object_far_from_origin() {
+  using Object = domain::creators::BinaryCompactObject::Object;
+  const double x_small_object = -5.994114163909991;
+  const double inner_radius_small_object = 0.0017791131221816642;
+  const domain::creators::BinaryCompactObject domain_creator{
+      Object{0.7638777787011296, 1.6, 0.005885836090009217, true,
+             std::optional<double>{1.0}, std::optional<double>{1.0}},
+      Object{inner_radius_small_object, 0.002846580995490663, x_small_object,
+             true, std::optional<double>{1.0},
+             std::optional<double>{2.0361632918473207}},
+      std::array<double, 2>{{0.0006923909238351327, 0.}},
+      24.,
+      1.e5,
+      1.0,
+      0_st,
+      3_st,
+      true,
+      domain::CoordinateMaps::Distribution::Projective,
+      std::vector<double>{},
+      domain::CoordinateMaps::Distribution::Inverse,
+      120.};
+  const auto domain = domain_creator.create_domain();
+
+  // Gauss-Lobatto grid points of the blocks around the small object, which
+  // include points on block faces, edges, and corners
+  const Mesh<3> mesh{13, Spectral::Basis::Legendre,
+                     Spectral::Quadrature::GaussLobatto};
+  const auto element_logical_coords = logical_coordinates(mesh);
+  tnsr::I<DataVector, 3, Frame::BlockLogical> logical_coords{};
+  for (size_t d = 0; d < 3; ++d) {
+    logical_coords.get(d) = element_logical_coords.get(d);
+  }
+  std::vector<tnsr::I<double, 3>> points{};
+  for (const auto& block : domain.blocks()) {
+    if (block.name().find("ObjectB") == std::string::npos) {
+      continue;
+    }
+    const auto block_coords = block.stationary_map()(logical_coords);
+    for (size_t i = 0; i < mesh.number_of_grid_points(); ++i) {
+      points.push_back(
+          tnsr::I<double, 3>{{get<0>(block_coords)[i], get<1>(block_coords)[i],
+                              get<2>(block_coords)[i]}});
+    }
+  }
+  REQUIRE(points.size() == 12 * mesh.number_of_grid_points());
+
+  std::vector<size_t> block_order{};
+  // Points that no block contains within the snapping tolerance of its logical
+  // coordinates. Without the search within roundoff of the inertial
+  // coordinates these points would not be located.
+  size_t num_points_outside_all_blocks = 0;
+  for (const auto& point : points) {
+    CAPTURE(point);
+    if (alg::none_of(domain.blocks(), [&point](const Block<3>& block) {
+          return block_logical_coordinates_single_point(point, block)
+              .has_value();
+        })) {
+      ++num_points_outside_all_blocks;
+    }
+    const auto result = block_logical_coordinates_single_point(point, domain);
+    REQUIRE(result.has_value());
+    const auto& x_logical = result->data;
+    for (size_t d = 0; d < 3; ++d) {
+      CHECK(abs(x_logical.get(d)) <= 1.);
+    }
+    const auto mapped_point =
+        domain.blocks()[result->id.get_index()].stationary_map()(x_logical);
+    for (size_t d = 0; d < 3; ++d) {
+      CHECK(equal_within_roundoff(mapped_point.get(d), point.get(d),
+                                  std::numeric_limits<double>::epsilon() * 100.,
+                                  abs(x_small_object)));
+    }
+    // The point is also located with a block order. The block can differ from
+    // the one found without a block order: roundoff can also put a point on a
+    // shared face inside both blocks by more than the snapping tolerance, so
+    // it isn't recognized as a face point.
+    const auto result_with_block_order = block_logical_coordinates_single_point(
+        point, domain, std::numeric_limits<double>::signaling_NaN(), {},
+        make_not_null(&block_order));
+    REQUIRE(result_with_block_order.has_value());
+    const auto mapped_point_with_block_order =
+        domain.blocks()[result_with_block_order->id.get_index()]
+            .stationary_map()(result_with_block_order->data);
+    for (size_t d = 0; d < 3; ++d) {
+      CHECK(equal_within_roundoff(
+          mapped_point_with_block_order.get(d), point.get(d),
+          std::numeric_limits<double>::epsilon() * 100., abs(x_small_object)));
+    }
+  }
+
+  // The points above include ones that hit the roundoff failure
+  CHECK(num_points_outside_all_blocks > 0);
+
+  // Points in the excision, ten times the tolerance inside its boundary (in
+  // inertial coordinates: 100 epsilon |x| ~ 1.3e-13), and further, are still
+  // outside the domain
+  for (const double relative_offset : {1.e-9, 1.e-6}) {
+    for (const auto& direction : std::array<std::array<double, 3>, 3>{
+             {{{1., 0., 0.}}, {{0., 1., 0.}}, {{0., 0., -1.}}}}) {
+      const double radius = inner_radius_small_object * (1. - relative_offset);
+      const tnsr::I<double, 3> point{
+          {x_small_object + radius * direction[0],
+           0.0006923909238351327 + radius * direction[1],
+           radius * direction[2]}};
+      CAPTURE(point);
+      CHECK_FALSE(
+          block_logical_coordinates_single_point(point, domain).has_value());
+    }
+  }
+}
+
 // Points on shared block boundaries must be assigned to the block with the
 // smallest ID, independent of the `block_order` used to accelerate the search.
 // Otherwise the result depends on the order in which points are processed.
@@ -1034,4 +1158,5 @@ SPECTRE_TEST_CASE("Unit.Domain.BlockAndElementLogicalCoords",
   test_element_ids_are_uniquely_determined();
   test_block_logical_coordinates_with_roundoff_error();
   test_block_order_independence();
+  test_small_object_far_from_origin();
 }

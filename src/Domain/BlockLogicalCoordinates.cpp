@@ -3,9 +3,13 @@
 
 #include "Domain/BlockLogicalCoordinates.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <limits>
 #include <optional>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "DataStructures/IdPair.hpp"
@@ -24,9 +28,12 @@
 #include "Utilities/Literals.hpp"
 #include "Utilities/Numeric.hpp"
 
+namespace {
+// The block-logical coordinates of the point as the block's map inverse returns
+// them, i.e. not yet snapped to the block's faces or checked to be in the block
 template <size_t Dim, typename Fr>
 std::optional<tnsr::I<double, Dim, ::Frame::BlockLogical>>
-block_logical_coordinates_single_point(
+unsnapped_block_logical_coordinates(
     const tnsr::I<double, Dim, Fr>& input_point, const Block<Dim>& block,
     const double time, const domain::FunctionsOfTimeMap& functions_of_time) {
   std::optional<tnsr::I<double, Dim, ::Frame::BlockLogical>> logical_point{};
@@ -112,16 +119,64 @@ block_logical_coordinates_single_point(
     }
   }
 
+  return logical_point;
+}
+
+// Maps block-logical coordinates to the frame `Fr` with the block's maps, as
+// the inverse of `unsnapped_block_logical_coordinates`
+template <size_t Dim, typename Fr>
+tnsr::I<double, Dim, Fr> map_block_logical_coordinates(
+    const tnsr::I<double, Dim, ::Frame::BlockLogical>& logical_point,
+    const Block<Dim>& block, const double time,
+    const domain::FunctionsOfTimeMap& functions_of_time) {
+  if (block.is_time_dependent()) {
+    const auto x_grid = block.moving_mesh_logical_to_grid_map()(logical_point);
+    if constexpr (std::is_same_v<Fr, ::Frame::Inertial>) {
+      return block.moving_mesh_grid_to_inertial_map()(x_grid, time,
+                                                      functions_of_time);
+    } else if constexpr (std::is_same_v<Fr, ::Frame::Distorted>) {
+      return block.moving_mesh_grid_to_distorted_map()(x_grid, time,
+                                                       functions_of_time);
+    } else {
+      static_assert(std::is_same_v<Fr, ::Frame::Grid>,
+                    "Cannot convert from Grid frame to given frame");
+      (void)time;
+      (void)functions_of_time;
+      return x_grid;
+    }
+  } else {
+    const auto x_inertial = block.stationary_map()(logical_point);
+    tnsr::I<double, Dim, Fr> result{};
+    for (size_t d = 0; d < Dim; ++d) {
+      result.get(d) = x_inertial.get(d);
+    }
+    return result;
+  }
+}
+
+// Whether the logical coordinate in dimension `d` is bounded by the block's
+// faces, i.e. must lie in [-1, 1]
+template <size_t Dim>
+bool is_bounded(const Block<Dim>& block, const size_t d) {
+  const auto topology = gsl::at(block.topologies(), d);
+  return topology == domain::Topology::I1 or
+         topology == domain::Topology::B1Radial or
+         topology == domain::Topology::B2Radial or
+         topology == domain::Topology::B3Radial;
+}
+
+// Snaps logical coordinates within roundoff of the block's faces (and center)
+// to them, and returns `std::nullopt` if the point is outside the block
+template <size_t Dim>
+std::optional<tnsr::I<double, Dim, ::Frame::BlockLogical>> snap_to_block(
+    std::optional<tnsr::I<double, Dim, ::Frame::BlockLogical>> logical_point,
+    const Block<Dim>& block) {
   if (not logical_point.has_value()) {
     return std::nullopt;
   }
 
   for (size_t d = 0; d < Dim; ++d) {
-    const auto topology = gsl::at(block.topologies(), d);
-    if (topology == domain::Topology::I1 or
-        topology == domain::Topology::B1Radial or
-        topology == domain::Topology::B2Radial or
-        topology == domain::Topology::B3Radial) {
+    if (is_bounded(block, d)) {
       // Map inverses may report logical coordinates outside [-1, 1] due to
       // numerical roundoff error. In that case we clamp them to -1 or 1 so
       // that a consistent block is chosen here independent of roundoff error.
@@ -153,6 +208,88 @@ block_logical_coordinates_single_point(
   return logical_point;
 }
 
+// Points that no block contains within roundoff of its logical coordinates
+// (see `block_logical_coordinates_single_point`) may still lie in a block
+// within roundoff of their coordinates in the frame `Fr`.
+//
+// The snapping tolerance above is fixed in logical coordinates, but roundoff
+// is not: the frame coordinates carry roundoff of order `epsilon * |x|`, and
+// the map inverse multiplies it by the inverse Jacobian `|dxi/dx|`, which
+// scales as 1 / (block size). Around a small block far from the origin, e.g.
+// the shells around the small object of a binary with a large mass ratio, grid
+// points on the block's faces therefore come back with logical coordinates
+// outside [-1, 1] by more than the snapping tolerance (up to ~1e-12 for shells
+// of radius ~2e-3 at |x| ~ 6, where |dxi/dx| ~ 2e3), and no block contains
+// them. Raising the logical tolerance would not fix this for smaller blocks,
+// and would accept points far outside large blocks (a logical tolerance of
+// 1e-11 is a distance of 1e-6 in an outer shell of radius 1e5).
+//
+// So the tolerance is applied in the frame coordinates instead: for each block
+// whose map inverse returns logical coordinates outside the block by less than
+// `max_logical_excess`, clamp them to [-1, 1] and accept the block if the
+// clamped point maps back to the input point within roundoff in the frame
+// `Fr`, i.e. within `100 epsilon (|x_d| + max_d |x_d|)` in each component. The
+// clamped point is a point of the block, so a point is accepted only if it is
+// that close to the block, whatever the block's size. Of all accepted blocks
+// the one with the smallest ID is chosen, as for points on shared boundaries.
+//
+// `max_logical_excess` only limits the cost (the forward map is evaluated only
+// for blocks that miss the point by little): it must exceed the logical
+// excess of any point that passes the frame check, about
+// `|dxi/dx| * 200 epsilon |x|`, so it admits inverse Jacobians up to ~4e6 at
+// |x| ~ 6 (blocks down to ~1e-6).
+constexpr double max_logical_excess = 1.e-6;
+
+template <size_t Dim, typename Fr>
+BlockLogicalCoords<Dim> locate_within_frame_roundoff(
+    const tnsr::I<double, Dim, Fr>& input_point,
+    std::vector<std::pair<size_t, tnsr::I<double, Dim, ::Frame::BlockLogical>>>
+        candidates,
+    const Domain<Dim>& domain, const double time,
+    const domain::FunctionsOfTimeMap& functions_of_time) {
+  std::sort(
+      candidates.begin(), candidates.end(),
+      [](const auto& lhs, const auto& rhs) { return lhs.first < rhs.first; });
+  double scale = 0.;
+  for (size_t d = 0; d < Dim; ++d) {
+    scale = std::max(scale, abs(input_point.get(d)));
+  }
+  for (auto& [block_id, logical_point] : candidates) {
+    const auto& block = domain.blocks()[block_id];
+    for (size_t d = 0; d < Dim; ++d) {
+      if (is_bounded(block, d)) {
+        logical_point.get(d) = std::clamp(logical_point.get(d), -1., 1.);
+      }
+    }
+    const auto mapped_point = map_block_logical_coordinates<Dim, Fr>(
+        logical_point, block, time, functions_of_time);
+    bool is_same_point = true;
+    for (size_t d = 0; d < Dim; ++d) {
+      if (not equal_within_roundoff(
+              mapped_point.get(d), input_point.get(d),
+              std::numeric_limits<double>::epsilon() * 100.0, scale)) {
+        is_same_point = false;
+        break;
+      }
+    }
+    if (is_same_point) {
+      return make_id_pair(domain::BlockId(block_id), std::move(logical_point));
+    }
+  }
+  return std::nullopt;
+}
+}  // namespace
+
+template <size_t Dim, typename Fr>
+std::optional<tnsr::I<double, Dim, ::Frame::BlockLogical>>
+block_logical_coordinates_single_point(
+    const tnsr::I<double, Dim, Fr>& input_point, const Block<Dim>& block,
+    const double time, const domain::FunctionsOfTimeMap& functions_of_time) {
+  return snap_to_block(unsnapped_block_logical_coordinates(
+                           input_point, block, time, functions_of_time),
+                       block);
+}
+
 template <size_t Dim, typename Fr>
 BlockLogicalCoords<Dim> block_logical_coordinates_single_point(
     const tnsr::I<double, Dim, Fr>& input_point, const Domain<Dim>& domain,
@@ -173,12 +310,29 @@ BlockLogicalCoords<Dim> block_logical_coordinates_single_point(
                                 : domain.blocks().size();
   ASSERT(num_blocks <= domain.blocks().size(),
          "The block order has more entries than the domain has blocks.");
+  // Blocks that miss the point by little more than roundoff, see
+  // `locate_within_frame_roundoff`
+  std::vector<std::pair<size_t, tnsr::I<double, Dim, ::Frame::BlockLogical>>>
+      near_misses{};
   for (size_t i = 0; i < num_blocks; ++i) {
     size_t block_id = block_order.has_value() ? (*block_order.value())[i] : i;
     ASSERT(block_id < domain.blocks().size(),
            "Block ID " << block_id << " is out of bounds.");
-    auto x_logical = block_logical_coordinates_single_point(
+    auto x_logical_unsnapped = unsnapped_block_logical_coordinates(
         input_point, domain.blocks()[block_id], time, functions_of_time);
+    if (x_logical_unsnapped.has_value()) {
+      double excess = 0.;
+      for (size_t d = 0; d < Dim; ++d) {
+        if (is_bounded(domain.blocks()[block_id], d)) {
+          excess = std::max(excess, abs(x_logical_unsnapped->get(d)) - 1.);
+        }
+      }
+      if (excess > 0. and excess < max_logical_excess) {
+        near_misses.emplace_back(block_id, *x_logical_unsnapped);
+      }
+    }
+    auto x_logical = snap_to_block(std::move(x_logical_unsnapped),
+                                   domain.blocks()[block_id]);
     if (x_logical.has_value()) {
       // A point on a shared block boundary must be assigned to the block with
       // the smallest ID, independent of the block order. Otherwise the result
@@ -239,7 +393,11 @@ BlockLogicalCoords<Dim> block_logical_coordinates_single_point(
                           std::move(x_logical.value()));
     }
   }
-  return std::nullopt;
+  if (near_misses.empty()) {
+    return std::nullopt;
+  }
+  return locate_within_frame_roundoff(input_point, std::move(near_misses),
+                                      domain, time, functions_of_time);
 }
 
 template <size_t Dim, typename Fr>
