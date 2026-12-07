@@ -11,6 +11,7 @@
 #include "NumericalAlgorithms/Strahlkorper/Strahlkorper.hpp"
 #include "NumericalAlgorithms/Strahlkorper/Tags.hpp"
 #include "ParallelAlgorithms/ApparentHorizonFinder/HorizonAliases.hpp"
+#include "PointwiseFunctions/GeneralRelativity/Surfaces/Spin.hpp"
 #include "PointwiseFunctions/GeneralRelativity/Surfaces/Tags.hpp"
 #include "Utilities/ErrorHandling/SegfaultHandler.hpp"
 
@@ -58,12 +59,66 @@ void bind_horizon_quantities_impl(py::module& m) {
       py::arg("spatial_christoffel_second_kind"), py::arg("spatial_ricci"));
 }
 
+void bind_spin_diagnostics(py::module& m) {
+  using Frame = ::Frame::Inertial;
+  static constexpr size_t Dim = 3;
+  m.def(
+      "spin_diagnostics",
+      [](ylm::Strahlkorper<Frame> horizon,
+         tnsr::ii<DataVector, Dim, Frame> spatial_metric,
+         tnsr::II<DataVector, Dim, Frame> inv_spatial_metric,
+         tnsr::ii<DataVector, Dim, Frame> extrinsic_curvature,
+         tnsr::Ijj<DataVector, Dim, Frame> spatial_christoffel_second_kind,
+         tnsr::ii<DataVector, Dim, Frame> spatial_ricci,
+         const size_t number_of_modes) -> py::dict {
+        const auto box = db::create<
+            tmpl::append<tmpl::list<ylm::Tags::Strahlkorper<Frame>>,
+                         ::ah::vars_to_interpolate_to_target<Dim, Frame>>,
+            tmpl::push_back<::ah::compute_items_on_target<Dim, Frame>,
+                            gr::surfaces::Tags::DimensionlessSpinVectorCompute<
+                                Frame, Frame>>>(
+            std::move(horizon), std::move(spatial_metric),
+            std::move(inv_spatial_metric), std::move(extrinsic_curvature),
+            std::move(spatial_christoffel_second_kind),
+            std::move(spatial_ricci));
+        const auto diagnostics = gr::surfaces::spin_diagnostics(
+            db::get<ylm::Tags::RicciScalar>(box),
+            db::get<gr::surfaces::Tags::SpinFunction>(box),
+            db::get<gr::Tags::SpatialMetric<DataVector, Dim, Frame>>(box),
+            db::get<ylm::Tags::Tangents<Frame>>(box),
+            db::get<ylm::Tags::Strahlkorper<Frame>>(box),
+            db::get<gr::surfaces::Tags::AreaElement<Frame>>(box),
+            number_of_modes);
+        py::dict result{};
+        result["eigenvalues_real"] = diagnostics.eigenvalues_real;
+        result["eigenvalues_imag"] = diagnostics.eigenvalues_imag;
+        result["l1_fraction"] = diagnostics.l1_fraction;
+        result["spin_of_mode"] = diagnostics.spin_of_mode;
+        result["coordinate_spin"] = diagnostics.coordinate_spin;
+        result["spin_orthonormal"] = diagnostics.spin_orthonormal;
+        result["DimensionfulSpinMagnitude"] =
+            db::get<gr::surfaces::Tags::DimensionfulSpinMagnitude>(box);
+        result["ChristodoulouMass"] =
+            db::get<gr::surfaces::Tags::ChristodoulouMass>(box);
+        result["IrreducibleMass"] =
+            db::get<gr::surfaces::Tags::IrreducibleMass>(box);
+        result["DimensionlessSpinVector"] =
+            db::get<gr::surfaces::Tags::DimensionlessSpinVector<Frame>>(box);
+        return result;
+      },
+      py::arg("horizon"), py::arg("spatial_metric"),
+      py::arg("inv_spatial_metric"), py::arg("extrinsic_curvature"),
+      py::arg("spatial_christoffel_second_kind"), py::arg("spatial_ricci"),
+      py::arg("number_of_modes") = 12);
+}
+
 PYBIND11_MODULE(_Pybindings, m) {  // NOLINT
   enable_segfault_handler();
   py::module_::import("spectre.DataStructures");
   py::module_::import("spectre.DataStructures.Tensor");
   py::module_::import("spectre.SphericalHarmonics");
   bind_horizon_quantities_impl<Frame::Inertial>(m);
+  bind_spin_diagnostics(m);
 }
 
 }  // namespace gr::surfaces::py_bindings

@@ -3,10 +3,13 @@
 
 #include "PointwiseFunctions/GeneralRelativity/Surfaces/Spin.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
 #include <limits>
+#include <numeric>
+#include <vector>
 
 #include "DataStructures/DataVector.hpp"
 #include "DataStructures/Matrix.hpp"
@@ -356,6 +359,128 @@ double get_spin_magnitude(const std::array<DataVector, 3>& potentials,
 }  // namespace
 
 namespace gr::surfaces {
+SpinDiagnostics spin_diagnostics(
+    const Scalar<DataVector>& ricci_scalar,
+    const Scalar<DataVector>& spin_function,
+    const tnsr::ii<DataVector, 3, Frame::Inertial>& spatial_metric,
+    const ylm::Tags::aliases::Jacobian<Frame::Inertial>& tangents,
+    const ylm::Strahlkorper<Frame::Inertial>& strahlkorper,
+    const Scalar<DataVector>& area_element, const size_t number_of_modes) {
+  const auto& ylm = strahlkorper.ylm_spherepack();
+  const Scalar<DataVector> sin_theta{sin(ylm.theta_phi_points()[0])};
+  const auto surface_metric =
+      get_surface_metric(spatial_metric, tangents, sin_theta);
+  const auto inverse_surface_metric =
+      determinant_and_inverse(surface_metric).second;
+  const auto trace_christoffel_second_kind = get_trace_christoffel_second_kind(
+      surface_metric, inverse_surface_metric, sin_theta, ylm);
+  const size_t matrix_dimension = get_matrix_dimension(ylm);
+  Matrix left_matrix(matrix_dimension, matrix_dimension, 0.0);
+  Matrix right_matrix(matrix_dimension, matrix_dimension, 0.0);
+  get_left_and_right_eigenproblem_matrices(
+      &left_matrix, &right_matrix, inverse_surface_metric,
+      trace_christoffel_second_kind, sin_theta, ricci_scalar, ylm);
+  DataVector eigenvalues_real_part(matrix_dimension, 0.0);
+  DataVector eigenvalues_im_part(matrix_dimension, 0.0);
+  Matrix eigenvectors(matrix_dimension, matrix_dimension, 0.0);
+  find_generalized_eigenvalues(&eigenvalues_real_part, &eigenvalues_im_part,
+                               &eigenvectors, left_matrix, right_matrix);
+
+  // Order of the modes by the magnitude of the real part, as the spin
+  // magnitude selects them
+  std::vector<size_t> order(matrix_dimension);
+  std::iota(order.begin(), order.end(), 0);
+  std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+    return std::abs(eigenvalues_real_part[a]) <
+           std::abs(eigenvalues_real_part[b]);
+  });
+  // l of each row
+  std::vector<size_t> row_l{};
+  for (auto iter = ylm::SpherepackIterator(ylm.l_max(), ylm.m_max()); iter;
+       ++iter) {
+    if (iter.l() > 0 and iter.l() < ylm.l_max() - 1) {
+      row_l.push_back(iter.l());
+    }
+  }
+  const double area = ylm.definite_integral(get(area_element).data());
+  const auto spin_of_potential = [&](DataVector potential) {
+    DataVector integrand = potential * get(area_element);
+    const double average = ylm.definite_integral(integrand.data()) / area;
+    integrand = square(potential - average) * get(area_element);
+    const double norm = ylm.definite_integral(integrand.data());
+    potential *= sqrt(cube(area) / (48.0 * square(M_PI) * norm));
+    integrand = potential * get(spin_function) * get(area_element);
+    return ylm.definite_integral(integrand.data()) / (8.0 * M_PI);
+  };
+
+  SpinDiagnostics result{};
+  const size_t n = std::min(number_of_modes, matrix_dimension);
+  for (size_t k = 0; k < n; ++k) {
+    const size_t index = order[k];
+    result.eigenvalues_real.push_back(eigenvalues_real_part[index]);
+    result.eigenvalues_imag.push_back(eigenvalues_im_part[index]);
+    DataVector spectral(ylm.spectral_size(), 0.0);
+    double total = 0.0;
+    double l1 = 0.0;
+    size_t row = 0;
+    for (auto iter = ylm::SpherepackIterator(ylm.l_max(), ylm.m_max()); iter;
+         ++iter) {
+      if (iter.l() > 0 and iter.l() < ylm.l_max() - 1) {
+        spectral[iter()] = eigenvectors(row, index);
+        total += square(eigenvectors(row, index));
+        if (row_l[row] == 1) {
+          l1 += square(eigenvectors(row, index));
+        }
+        ++row;
+      }
+    }
+    result.l1_fraction.push_back(l1 / total);
+    result.spin_of_mode.push_back(
+        spin_of_potential(ylm.spec_to_phys(spectral)));
+  }
+  // The three selected potentials made orthonormal (Gram-Schmidt in the
+  // area-weighted inner product, averages removed) before the spin magnitude
+  {
+    std::array<DataVector, 3> potentials{};
+    for (size_t k = 0; k < 3 and k < matrix_dimension; ++k) {
+      DataVector spectral(ylm.spectral_size(), 0.0);
+      size_t row = 0;
+      for (auto iter = ylm::SpherepackIterator(ylm.l_max(), ylm.m_max()); iter;
+           ++iter) {
+        if (iter.l() > 0 and iter.l() < ylm.l_max() - 1) {
+          spectral[iter()] = eigenvectors(row, order[k]);
+          ++row;
+        }
+      }
+      DataVector potential = ylm.spec_to_phys(spectral);
+      DataVector integrand = potential * get(area_element);
+      potential -= ylm.definite_integral(integrand.data()) / area;
+      for (size_t j = 0; j < k; ++j) {
+        integrand = potential * gsl::at(potentials, j) * get(area_element);
+        potential -=
+            ylm.definite_integral(integrand.data()) * gsl::at(potentials, j);
+      }
+      integrand = square(potential) * get(area_element);
+      potential /= sqrt(ylm.definite_integral(integrand.data()));
+      gsl::at(potentials, k) = potential;
+    }
+    double squared = 0.0;
+    for (size_t k = 0; k < 3; ++k) {
+      squared += square(spin_of_potential(gsl::at(potentials, k)));
+    }
+    result.spin_orthonormal = sqrt(squared);
+  }
+  // Coordinate l=1 potentials (rotations about the expansion center's axes)
+  const auto theta_phi = ylm.theta_phi_points();
+  const DataVector& theta = theta_phi[0];
+  const DataVector& phi = theta_phi[1];
+  result.coordinate_spin = {
+      spin_of_potential(DataVector(sin(theta) * cos(phi))),
+      spin_of_potential(DataVector(sin(theta) * sin(phi))),
+      spin_of_potential(DataVector(cos(theta)))};
+  return result;
+}
+
 template <typename Frame>
 void spin_function(const gsl::not_null<Scalar<DataVector>*> result,
                    const ylm::Tags::aliases::Jacobian<Frame>& tangents,

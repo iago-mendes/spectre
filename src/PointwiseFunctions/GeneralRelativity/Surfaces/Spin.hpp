@@ -4,7 +4,10 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
+#include <vector>
 
+#include "DataStructures/Tensor/IndexType.hpp"
 #include "DataStructures/Tensor/TypeAliases.hpp"
 #include "NumericalAlgorithms/Strahlkorper/TagsTypeAliases.hpp"
 
@@ -125,6 +128,28 @@ double dimensionful_spin_magnitude(
     const ylm::Strahlkorper<Frame>& strahlkorper,
     const Scalar<DataVector>& area_element);
 /// @}
+
+/// Diagnostics of the spin magnitude's eigenproblem (debugging only): the
+/// `number_of_modes` modes with the smallest-magnitude real eigenvalue, in the
+/// order the spin magnitude ranks them, with each mode's fraction of l = 1 and
+/// the spin its normalized potential gives; and the spins of the three
+/// coordinate l = 1 potentials (x, y, z rotations about the expansion center).
+struct SpinDiagnostics {
+  std::vector<double> eigenvalues_real{};
+  std::vector<double> eigenvalues_imag{};
+  std::vector<double> l1_fraction{};
+  std::vector<double> spin_of_mode{};
+  std::array<double, 3> coordinate_spin{};
+  double spin_orthonormal{};
+};
+
+SpinDiagnostics spin_diagnostics(
+    const Scalar<DataVector>& ricci_scalar,
+    const Scalar<DataVector>& spin_function,
+    const tnsr::ii<DataVector, 3, Frame::Inertial>& spatial_metric,
+    const ylm::Tags::aliases::Jacobian<Frame::Inertial>& tangents,
+    const ylm::Strahlkorper<Frame::Inertial>& strahlkorper,
+    const Scalar<DataVector>& area_element, size_t number_of_modes);
 
 /// @{
 /*!
