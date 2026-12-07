@@ -26,6 +26,24 @@ DEFAULT_NEAR_SINGULAR_STEP: NearSingularStep = "none"
 # Dennis & Schnabel's threshold of the condition number, macheps^(-1/2)
 DEFAULT_CONDITION_THRESHOLD = float(np.finfo(float).eps ** -0.5)
 
+# What a globalization does with a trial step whose point is outside the
+# domain of the free data (option 'infeasible_step', see 'control_id'):
+# - shorten: scale the step by the enforced step-size constraints after the
+#   globalization chose it (the trial is never rejected for it).
+# - reject: reject the trial before its solve, as a trial point where f is
+#   undefined (f = inf). Dennis & Schnabel's backtracking then cuts the line
+#   search's lambda and the trust radius to the lower bound 0.1 of their
+#   quadratic fit (Algorithms A6.3.1, step 4, book p. 326, and A6.4.5, step
+#   9b, pp. 339-341), since the fit's minimum is at 0. The domain is the
+#   conformal masses > 0, effective spins <= MAX_EFFECTIVE_SPIN, and x_A >
+#   MIN_X_A at the trial point; the step-size constraints are not applied.
+InfeasibleStep = Literal["shorten", "reject"]
+INFEASIBLE_STEPS: List[InfeasibleStep] = ["shorten", "reject"]
+DEFAULT_INFEASIBLE_STEP: InfeasibleStep = "shorten"
+INFEASIBLE_SHRINK_FACTOR = 0.1
+# The trust region stops after this many infeasible trials in a row
+MAX_INFEASIBLE_TRIALS = 20
+
 # The hook step's mu is solved until |s(mu)| is within this relative error of
 # the radius (Dennis & Schnabel accept [0.75, 1.5] times the radius to save
 # factorizations; here the SVD makes every iteration cheap)

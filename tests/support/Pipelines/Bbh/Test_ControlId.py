@@ -27,6 +27,7 @@ from spectre.Pipelines.Bbh.ControlId import (
     GLOBALIZATION_LEGEND,
     GLOBALIZATION_MAX_TRIALS,
     GLOBALIZATIONS,
+    INFEASIBLE_STEPS,
     LEGACY_GLOBALIZATION_COLUMNS,
     MAX_EFFECTIVE_SPIN,
     NEAR_SINGULAR_STEPS,
@@ -2262,6 +2263,81 @@ class TestGlobalization(unittest.TestCase):
                 current = solve
         self.assertEqual(checked, len(hook_rows))
 
+    def test_infeasible_step(self):
+        # The option needs a globalization (checked before any solve)
+        with self.assertRaisesRegex(AssertionError, "needs a 'globalization'"):
+            control_id(
+                id_input_file_path=self.test_dir / "InitialData.yaml",
+                control_params=SEEDING_CONTROL_PARAMS,
+                infeasible_step="reject",
+            )
+        # 'shorten' is the default, and naming it changes nothing
+        default = self.run_control("default", globalization="trust_region")
+        rows = default["Globalization"]
+        npt.assert_array_equal(
+            column(rows, "InfeasibleStep"), INFEASIBLE_STEPS.index("shorten")
+        )
+        npt.assert_array_equal(column(rows, "InfeasibleTrials"), 0.0)
+        self.run_control(
+            "explicit_shorten",
+            globalization="trust_region",
+            infeasible_step="shorten",
+        )
+        for name, table in default.items():
+            npt.assert_array_equal(self.tables[name], table, name)
+
+        # A steep response: the first step goes to negative conformal masses,
+        # where a solve fails like the domain creator
+        def steep_masses(mass_a, mass_b):
+            if min(mass_a, mass_b) <= 0.0:
+                raise RuntimeError(
+                    "InvalidInputFileError: Value is below the lower bound"
+                    " of 0."
+                )
+            return 3.0 * mass_a, 3.0 * mass_b
+
+        kwargs = dict(measured_masses=steep_masses, initial_conformal_mass=0.5)
+        with self.assertRaisesRegex(RuntimeError, "below the lower bound"):
+            self.run_control("none", **kwargs)
+        with self.assertRaisesRegex(RuntimeError, "below the lower bound"):
+            self.run_control("shorten", globalization="trust_region", **kwargs)
+        for globalization in ["line_search", "trust_region"]:
+            tables = self.run_control(
+                f"reject_{globalization}",
+                globalization=globalization,
+                infeasible_step="reject",
+                **kwargs,
+            )
+            rows = tables["Globalization"]
+            self.assertLess(np.max(np.abs(tables["Residuals"][-1])), 1.0e-8)
+            npt.assert_allclose(
+                tables["FreeData"][-1][:2], [1.0 / 6.0, 1.0 / 6.0], rtol=1e-6
+            )
+            # No solve was at an infeasible point, and the first step's
+            # infeasible trials were rejected without a solve
+            calls = mock_control_generate_id.calls
+            self.assertEqual(len(calls), len(tables["Residuals"]) - 1)
+            for call in calls:
+                self.assertGreater(call["conformal_mass_a"], 0.0)
+                self.assertGreater(call["conformal_mass_b"], 0.0)
+            npt.assert_array_equal(
+                column(rows, "InfeasibleStep"), INFEASIBLE_STEPS.index("reject")
+            )
+            self.assertEqual(column(rows, "InfeasibleTrials")[0], 1.0)
+            # The step-size constraints are not applied
+            npt.assert_array_equal(tables["StepSizeConstraints"][:, 3], 1.0)
+            if globalization == "line_search":
+                self.assertEqual(column(rows, "LineSearchAlpha")[0], 0.1)
+            else:
+                first_step = (
+                    tables["FreeData"][1] - tables["FreeData"][0]
+                ) / tables["ControlScales"][0][:8]
+                npt.assert_allclose(
+                    column(rows, "TrustRadius")[0],
+                    np.linalg.norm(first_step),
+                    rtol=1e-12,
+                )
+
     def test_initial_finite_difference(self):
         # The option needs a globalization (checked before any solve)
         with self.assertRaisesRegex(AssertionError, "needs a 'globalization'"):
@@ -2587,11 +2663,11 @@ def mock_restart_generate_id(
             globalization=kwargs.get("control_globalization", "none"),
             # Only when it is set, so that the calls of loops without it
             # compare equal
-            **(
-                {"trust_region_step": kwargs["control_trust_region_step"]}
-                if "control_trust_region_step" in kwargs
-                else {}
-            ),
+            **{
+                key: kwargs[f"control_{key}"]
+                for key in ["trust_region_step", "infeasible_step"]
+                if f"control_{key}" in kwargs
+            },
             **{
                 key: np.asarray(value, dtype=float).tolist()
                 for key, value in free_data.items()
@@ -2790,6 +2866,9 @@ class TestRestartControlId(unittest.TestCase):
                     ),
                     trust_region_step=next_with.get(
                         "control_trust_region_step", "dogleg"
+                    ),
+                    infeasible_step=next_with.get(
+                        "control_infeasible_step", "shorten"
                     ),
                     initial_finite_difference=next_with.get(
                         "control_initial_finite_difference", False
@@ -3494,6 +3573,55 @@ class TestRestartControlId(unittest.TestCase):
         self.assertEqual(
             record["changed_options"],
             {"control_trust_region_step": {"old": "dogleg", "new": "hook"}},
+        )
+
+    def test_restart_with_infeasible_step(self):
+        # A loop that rejects infeasible trial points, restarted from every
+        # solve, reproduces itself; a loop restarted with the option records
+        # it as changed
+        mock_restart_measured_params.mass = saturating_mass
+        id_dir, calls, last_run_dir = self.run_control(
+            "Uninterrupted",
+            initial_conformal_mass=SATURATING_INITIAL_CONFORMAL_MASS,
+            control_globalization="trust_region",
+            control_infeasible_step="reject",
+        )
+        rows = read_control_params(id_dir)["Globalization.dat"]
+        npt.assert_array_equal(
+            column(rows, "InfeasibleStep"), INFEASIBLE_STEPS.index("reject")
+        )
+        for restart_iteration in range(len(calls)):
+            restart_dir, restart_calls, restart_last_run_dir = self.restart(
+                id_dir,
+                f"Restart{restart_iteration}",
+                restart_iteration=restart_iteration,
+            )
+            self.assertEqual(
+                without_globs(restart_calls),
+                without_globs(calls[restart_iteration:]),
+            )
+            self.assertSameControlParams(restart_dir, id_dir)
+            self.assertEqual(
+                Path(restart_last_run_dir).name, Path(last_run_dir).name
+            )
+        plain_dir, _, _ = self.run_control(
+            "Plain",
+            initial_conformal_mass=SATURATING_INITIAL_CONFORMAL_MASS,
+            control_globalization="trust_region",
+        )
+        restart_dir, restart_calls, _ = self.restart(
+            plain_dir,
+            "PlainToReject",
+            restart_iteration=3,
+            infeasible_step="reject",
+        )
+        self.assertEqual(
+            {call["infeasible_step"] for call in restart_calls}, {"reject"}
+        )
+        record = yaml.safe_load((restart_dir / "Restart.yaml").read_text())
+        self.assertEqual(
+            record["changed_options"],
+            {"control_infeasible_step": {"old": "shorten", "new": "reject"}},
         )
 
     def test_restart_with_initial_finite_difference(self):

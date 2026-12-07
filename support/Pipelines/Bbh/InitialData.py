@@ -328,6 +328,7 @@ def generate_id(
     control_uphill_detection: bool = False,
     control_trust_region_internal_doubling: bool = False,
     control_trust_region_step: str = "dogleg",
+    control_infeasible_step: str = "shorten",
     control_initial_finite_difference: bool = False,
     control_near_singular_step: str = "none",
     control_condition_threshold: Optional[float] = None,
@@ -451,6 +452,9 @@ def generate_id(
       control_trust_region_step: Step of the 'trust_region', 'dogleg' or
         'hook' (Dennis & Schnabel's locally constrained optimal step). See
         'support.Pipelines.Bbh.ControlId'. (default: 'dogleg')
+      control_infeasible_step: What a globalization does with a trial point
+        outside the domain, 'shorten' or 'reject'. See
+        'support.Pipelines.Bbh.ControlId'. (default: 'shorten')
       control_initial_finite_difference: Before the first step of the control
         loop, recompute the columns of the initial Jacobian that dominate its
         Newton step by finite differences. See
@@ -668,6 +672,7 @@ def generate_id(
             control_trust_region_internal_doubling
         ),
         control_trust_region_step=control_trust_region_step,
+        control_infeasible_step=control_infeasible_step,
         control_initial_finite_difference=control_initial_finite_difference,
         control_near_singular_step=control_near_singular_step,
         control_condition_threshold=control_condition_threshold,
@@ -1008,6 +1013,17 @@ def generate_id(
         "Step of the trust region: the dogleg, or the hook"
         " (Levenberg-Marquardt) step that minimizes the linear model in the"
         " trust region exactly (Dennis & Schnabel, Sec. 6.4.1)."
+    ),
+)
+@click.option(
+    "--control-infeasible-step",
+    type=click.Choice(["shorten", "reject"]),
+    default="shorten",
+    show_default=True,
+    help=(
+        "What a globalization does with a trial point outside the domain:"
+        " shorten the step by the step-size constraints, or reject the trial"
+        " before its solve and shorten the line search or the trust region."
     ),
 )
 @click.option(

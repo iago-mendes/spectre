@@ -20,8 +20,13 @@ import spectre.IO.H5 as spectre_h5
 from spectre.IO.H5 import to_dataframe
 from spectre.Pipelines.Bbh.Globalization import (
     DEFAULT_CONDITION_THRESHOLD,
+    DEFAULT_INFEASIBLE_STEP,
     DEFAULT_NEAR_SINGULAR_STEP,
+    INFEASIBLE_SHRINK_FACTOR,
+    INFEASIBLE_STEPS,
+    MAX_INFEASIBLE_TRIALS,
     NEAR_SINGULAR_STEPS,
+    InfeasibleStep,
     NearSingularStep,
     backtrack,
     dogleg_step,
@@ -196,6 +201,10 @@ GLOBALIZATION_LEGEND = [
     # TRUST_REGION_STEPS), and the mu of a hook step (else NaN)
     "TrustRegionStep",
     "HookMu",
+    # Appended later: option 'infeasible_step' (index in INFEASIBLE_STEPS),
+    # and the trials rejected as infeasible since the last solve
+    "InfeasibleStep",
+    "InfeasibleTrials",
 ]
 # Columns of 'Globalization.dat' before the finite-difference fallback
 LEGACY_GLOBALIZATION_COLUMNS = 16
@@ -1288,6 +1297,7 @@ RESTART_OPTIONS = {
     "globalization_fallback": "control_globalization_fallback",
     "uphill_detection": "control_uphill_detection",
     "trust_region_step": "control_trust_region_step",
+    "infeasible_step": "control_infeasible_step",
     "near_singular_step": "control_near_singular_step",
     "condition_threshold": "control_condition_threshold",
     # Acts on the seeding of the solves after the restart iteration only (the
@@ -1306,6 +1316,7 @@ RESTART_OPTIONS_IN_TEMPLATE = {
     "control_globalization_fallback",
     "control_uphill_detection",
     "control_trust_region_step",
+    "control_infeasible_step",
     "control_near_singular_step",
     "control_condition_threshold",
     "numeric_initial_guess_max_control_residual",
@@ -1450,6 +1461,7 @@ def _restart_control_options(
             "trust_region_internal_doubling"
         ),
         "control_trust_region_step": "trust_region_step",
+        "control_infeasible_step": "infeasible_step",
         "control_initial_finite_difference": "initial_finite_difference",
         "control_near_singular_step": "near_singular_step",
         "control_condition_threshold": "condition_threshold",
@@ -1504,6 +1516,7 @@ def _restart_control_options(
         globalization_fallback=DEFAULT_GLOBALIZATION_FALLBACK,
         uphill_detection=False,
         trust_region_step=DEFAULT_TRUST_REGION_STEP,
+        infeasible_step=DEFAULT_INFEASIBLE_STEP,
         near_singular_step=DEFAULT_NEAR_SINGULAR_STEP,
         condition_threshold=None,
         numeric_initial_guess_max_control_residual=None,
@@ -1795,6 +1808,7 @@ def restart_control_id(
                     "max_step",
                     "globalization_fallback",
                     "trust_region_step",
+                    "infeasible_step",
                     "near_singular_step",
                     "condition_threshold",
                     "numeric_initial_guess_max_control_residual",
@@ -1944,6 +1958,7 @@ def control_id(
     uphill_detection: bool = False,
     trust_region_internal_doubling: bool = False,
     trust_region_step: TrustRegionStep = DEFAULT_TRUST_REGION_STEP,
+    infeasible_step: InfeasibleStep = DEFAULT_INFEASIBLE_STEP,
     initial_finite_difference: bool = False,
     near_singular_step: NearSingularStep = DEFAULT_NEAR_SINGULAR_STEP,
     condition_threshold: Optional[float] = None,
@@ -2170,8 +2185,13 @@ def control_id(
         (Default: False)
       trust_region_step: The step of the 'trust_region' when the Newton step
         is longer than Delta: 'dogleg' (above), or 'hook' (see
-        'TrustRegion.hook_step'), whose mu is recorded in the 'HookMu' column
-        of 'Globalization.dat'. Needs the 'trust_region'. (Default: 'dogleg')
+        'Globalization.hook_step'), whose mu is recorded in the 'HookMu'
+        column of 'Globalization.dat'. Needs the 'trust_region'.
+        (Default: 'dogleg')
+      infeasible_step: What a globalization does with a trial point outside
+        the domain: 'shorten' it by the step-size constraints, or 'reject' it
+        before its solve (see 'Globalization.INFEASIBLE_STEPS'). Needs a
+        'globalization'. (Default: 'shorten')
       initial_finite_difference: Before the first step of the loop, recompute
         the columns of the initial Jacobian that dominate its Newton step by
         finite differences, as the 'finite_difference' fallback does for a
@@ -2371,6 +2391,13 @@ def control_id(
     assert trust_region_step == DEFAULT_TRUST_REGION_STEP or (
         globalization == "trust_region"
     ), "The 'trust_region_step' needs the 'trust_region'."
+    assert infeasible_step in INFEASIBLE_STEPS, (
+        f"Unknown infeasible step '{infeasible_step}'. Choose from"
+        f" {INFEASIBLE_STEPS}."
+    )
+    assert infeasible_step == DEFAULT_INFEASIBLE_STEP or (
+        globalization != "none"
+    ), "The 'infeasible_step' needs a 'globalization'."
     assert not initial_finite_difference or (
         globalization != "none"
     ), "The 'initial_finite_difference' needs a 'globalization'."
@@ -2432,6 +2459,8 @@ def control_id(
         globalization_options["control_trust_region_internal_doubling"] = True
     if trust_region_step != DEFAULT_TRUST_REGION_STEP:
         globalization_options["control_trust_region_step"] = trust_region_step
+    if infeasible_step != DEFAULT_INFEASIBLE_STEP:
+        globalization_options["control_infeasible_step"] = infeasible_step
     if initial_finite_difference:
         globalization_options["control_initial_finite_difference"] = True
     if near_singular_step != DEFAULT_NEAR_SINGULAR_STEP:
@@ -3262,6 +3291,7 @@ def control_id(
                 near_singular_step,
                 resolved_condition_threshold,
                 trust_region_step,
+                infeasible_step,
             )
         recorded = recorded_data.get("Globalization")
         if recorded is None or recorded.size == 0:
@@ -3276,6 +3306,7 @@ def control_id(
                 previous.get("condition_threshold", condition_threshold)
                 or DEFAULT_CONDITION_THRESHOLD,
                 previous.get("trust_region_step", trust_region_step),
+                previous.get("infeasible_step", infeasible_step),
             )
         rows = recorded[recorded[:, 0] == step_solve]
         if len(rows) == 0:
@@ -3288,6 +3319,7 @@ def control_id(
                 DEFAULT_NEAR_SINGULAR_STEP,
                 DEFAULT_CONDITION_THRESHOLD,
                 DEFAULT_TRUST_REGION_STEP,
+                DEFAULT_INFEASIBLE_STEP,
             )
         row = dict(zip(GLOBALIZATION_LEGEND, rows[0]))
         return (
@@ -3299,27 +3331,46 @@ def control_id(
             NEAR_SINGULAR_STEPS[int(row.get("NearSingularStep", 0))],
             float(row.get("ConditionThreshold", DEFAULT_CONDITION_THRESHOLD)),
             TRUST_REGION_STEPS[int(row.get("TrustRegionStep", 0))],
+            INFEASIBLE_STEPS[int(row.get("InfeasibleStep", 0))],
         )
 
-    def constrain_step(Delta_u):
+    def infeasible_bounds(u):
+        """The bounds of the domain that the free data 'u' violates (see
+        'infeasible_step')"""
+        bounds = []
+        zeros = np.zeros(len(u))
+        for name, (mass, _, rotation, _, spin) in zip(
+            "AB", horizon_free_data(u, zeros)
+        ):
+            if mass <= 0.0:
+                bounds.append(f"conformal mass {name} <= 0")
+            if effective_spin(mass, rotation, spin) > MAX_EFFECTIVE_SPIN:
+                bounds.append(f"effective spin {name} > {MAX_EFFECTIVE_SPIN}")
+        if "CenterOfMass" in control_params:
+            idx = param_index_map["center_of_mass_offset"]
+            if Newtonian_x_A + u[idx] < MIN_X_A:
+                bounds.append("x_A < MIN_X_A")
+        return bounds
+
+    def constrain_step(Delta_u, enforced=None):
         """Shorten the step to satisfy the enforced step-size constraints. The
         whole step is scaled by the same alpha to preserve its direction.
         Returns the shortened step, alpha, the binding constraints, and the
         row of 'StepSizeConstraints.dat'."""
+        if enforced is None:
+            enforced = step_size_constraints
         alphas = step_size_alphas(u, Delta_u)
-        alpha = min(
-            [1.0] + [alphas[constraint] for constraint in step_size_constraints]
-        )
+        alpha = min([1.0] + [alphas[constraint] for constraint in enforced])
         binding = [
             constraint
-            for constraint in step_size_constraints
+            for constraint in enforced
             if alphas[constraint] <= alpha < 1.0
         ]
         logger.info(
             "Step-size constraints: "
             + ", ".join(
                 f"{constraint} alpha = {alphas[constraint]:g}"
-                + (" (enforced)" if constraint in step_size_constraints else "")
+                + (" (enforced)" if constraint in enforced else "")
                 for constraint in STEP_SIZE_CONSTRAINTS
             )
             + f". Applied alpha = {alpha:g}."
@@ -3387,8 +3438,8 @@ def control_id(
                 )
             check_replay("StepSizeConstraints", step_solve - 1, step_size_row)
         elif replaying(step_solve - 1) and (
-            [method_of(step_solve)[i] for i in (0, 2, 5, 6, 7)]
-            == [method_of(step_solve - 1)[i] for i in (0, 2, 5, 6, 7)]
+            [method_of(step_solve)[i] for i in (0, 2, 5, 6, 7, 8)]
+            == [method_of(step_solve - 1)[i] for i in (0, 2, 5, 6, 7, 8)]
         ):
             # The first new step: its alphas (of every constraint, enforced
             # or not) are computed from the replayed state, so they are the
@@ -3555,6 +3606,8 @@ def control_id(
         # step kept while the same model is tried at twice the radius
         radius_decreased = False
         kept_step = None
+        # Trials rejected as infeasible since the last solve
+        infeasible_trials = 0
 
         def queue_finite_difference_columns(reference_step):
             """Queues a finite-difference solve for each column of the
@@ -3721,6 +3774,7 @@ def control_id(
                 near_singular_method,
                 near_singular_threshold,
                 trust_region_step_method,
+                infeasible_step_method,
             ) = method_of(solve + 1)
             # The mu of a hook step (see 'trust_region_step')
             hook_mu = np.nan
@@ -3795,6 +3849,8 @@ def control_id(
                         np.nan,
                         0.0,
                         TRUST_REGION_STEPS.index(trust_region_step_method),
+                        np.nan,
+                        INFEASIBLE_STEPS.index(infeasible_step_method),
                         np.nan,
                     ]
                 )
@@ -3943,8 +3999,9 @@ def control_id(
                             active,
                             radius,
                         )
+                reject = infeasible_step_method == "reject"
                 Delta_u, alpha, binding, alphas, step_size_row = constrain_step(
-                    offered_step * u_scale
+                    offered_step * u_scale, () if reject else None
                 )
                 scaled_Delta_u = Delta_u / u_scale
                 if method == "line_search":
@@ -3957,6 +4014,36 @@ def control_id(
                             previous=None,
                         )
                     line_search_alpha = line_search["alpha"]
+                bounds = infeasible_bounds(u + Delta_u) if reject else []
+                if bounds:
+                    # Reject the trial point without a solve (see
+                    # 'infeasible_step')
+                    infeasible_trials += 1
+                    logger.info(
+                        f"Trial point outside the domain ({', '.join(bounds)}):"
+                        " rejected without a solve."
+                    )
+                    if method == "line_search":
+                        line_search["alpha"] *= INFEASIBLE_SHRINK_FACTOR
+                        line_search["previous"] = None
+                        exhausted = line_search["alpha"] < LINE_SEARCH_MIN_ALPHA
+                    else:
+                        trust_radius = (
+                            INFEASIBLE_SHRINK_FACTOR
+                            * np.linalg.norm(offered_step)
+                        )
+                        radius_decreased = True
+                        exhausted = infeasible_trials >= MAX_INFEASIBLE_TRIALS
+                    if not exhausted:
+                        continue
+                    infeasible_trials = 0
+                    fallback(
+                        method,
+                        fallback_method,
+                        f"its trial points are outside the domain ({bounds}).",
+                        scaled_Delta_u,
+                    )
+                    continue
                 # Checks before the solve, which cost no solve
                 predicted_change = np.dot(J, scaled_Delta_u)
                 failure = None
@@ -4181,8 +4268,11 @@ def control_id(
                         internal_doubling,
                         TRUST_REGION_STEPS.index(trust_region_step_method),
                         hook_mu,
+                        INFEASIBLE_STEPS.index(infeasible_step_method),
+                        infeasible_trials,
                     ]
                 )
+                infeasible_trials = 0
 
             if internal_doubling == 1.0:
                 # The next trial steps from the same free data with the same
@@ -4393,6 +4483,11 @@ def _restart_cli_scheduler_defaults():
     "--trust-region-step",
     type=click.Choice(TRUST_REGION_STEPS),
     help="Step of the trust region after the restart: dogleg or hook.",
+)
+@click.option(
+    "--infeasible-step",
+    type=click.Choice(INFEASIBLE_STEPS),
+    help="Infeasible trial points after the restart: shorten or reject.",
 )
 @click.option(
     "--uphill-detection",
