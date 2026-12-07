@@ -18,12 +18,21 @@ import yaml
 
 import spectre.IO.H5 as spectre_h5
 from spectre.IO.H5 import to_dataframe
+from spectre.Pipelines.Bbh.Globalization import (
+    DEFAULT_CONDITION_THRESHOLD,
+    DEFAULT_NEAR_SINGULAR_STEP,
+    NEAR_SINGULAR_STEPS,
+    NearSingularStep,
+    backtrack,
+    dogleg_step,
+    hook_step,
+    near_singular_newton_step,
+)
 from spectre.Pipelines.Bbh.InitialData import (
     TargetParams,
     generate_id,
     id_parameters,
 )
-from spectre.Pipelines.Bbh.TrustRegion import hook_step
 from spectre.support.DirectoryStructure import Segment, list_segments
 
 logger = logging.getLogger(__name__)
@@ -138,23 +147,6 @@ FINITE_DIFFERENCE_MAX_COLUMNS = 6
 # overshoot). The lengths must differ by at least the minimum ratio.
 UPHILL_MAX_RATE_RATIO = 3.0
 UPHILL_MIN_LENGTH_RATIO = 1.5
-# Safeguard of the globalizations' Newton step when the scaled Jacobian is
-# nearly singular, i.e., when its condition number sigma_max / sigma_min
-# exceeds a threshold (see 'near_singular_newton_step'):
-# - none: the Newton step -J^{-1} F.
-# - levenberg_marquardt: -(J^T J + mu I)^{-1} J^T F (Dennis & Schnabel, Sec.
-#   6.5).
-# - truncated_svd: -J^+ F over the singular directions with sigma >=
-#   sigma_max / threshold, i.e., the step leaves out the nearly null ones.
-NearSingularStep = Literal["none", "levenberg_marquardt", "truncated_svd"]
-NEAR_SINGULAR_STEPS: List[NearSingularStep] = [
-    "none",
-    "levenberg_marquardt",
-    "truncated_svd",
-]
-DEFAULT_NEAR_SINGULAR_STEP: NearSingularStep = "none"
-# Dennis & Schnabel's threshold of the condition number, macheps^(-1/2)
-DEFAULT_CONDITION_THRESHOLD = float(np.finfo(float).eps ** -0.5)
 # Columns of 'Globalization.dat', one row per solve with a globalization or
 # the 'secant' update. Codes: index in GLOBALIZATIONS and BROYDEN_UPDATES. NaN
 # where a column doesn't apply.
@@ -458,71 +450,6 @@ def spin_step_size_constraint(
 # background have raised it by up to 1.2 (q = 20 with spins, first step), the
 # stalled solve from a numeric guess by 2e5.
 SEEDED_SOLVE_MAX_RESIDUAL_GROWTH = 10.0
-
-
-def near_singular_newton_step(
-    jacobian: np.ndarray,
-    residual: np.ndarray,
-    method: NearSingularStep = DEFAULT_NEAR_SINGULAR_STEP,
-    condition_threshold: float = DEFAULT_CONDITION_THRESHOLD,
-) -> Tuple[np.ndarray, Dict]:
-    """Newton step -J^{-1} F of the scaled control variables, safeguarded when
-    J is nearly singular.
-
-    The safeguard acts when the condition number kappa = sigma_max / sigma_min
-    of J (its singular values) exceeds the 'condition_threshold':
-    - 'levenberg_marquardt': the step -(J^T J + mu I)^{-1} J^T F of Dennis &
-      Schnabel (Sec. 6.5, p. 151), with mu = max((n macheps)^{1/2}
-      |J^T J|_1, (sigma_max / threshold)^2). The first is their mu; the
-      second damps the singular directions with sigma < sigma_max / threshold
-      by sigma^2 / (sigma^2 + mu) <= 1/2, so a threshold below theirs
-      (macheps^{-1/2}) damps more.
-    - 'truncated_svd': the pseudo-inverse step -sum_i v_i (u_i . F) / sigma_i
-      over the singular directions with sigma_i >= sigma_max / threshold.
-    Both are descent directions of f = |F|^2 / 2. Dennis & Schnabel estimate
-    the condition number of J from its QR factorization; here it is computed
-    exactly, since J is small.
-
-    Returns the step and a dict with the 'condition' number, whether the step
-    was 'regularized', and the 'mu' (Levenberg-Marquardt) or the 'rank' (the
-    number of singular directions kept by the truncated SVD), NaN otherwise.
-    """
-    assert method in NEAR_SINGULAR_STEPS, (
-        f"Unknown near-singular step '{method}'. Choose from"
-        f" {NEAR_SINGULAR_STEPS}."
-    )
-    jacobian = np.asarray(jacobian, dtype=float)
-    residual = np.asarray(residual, dtype=float)
-    U, singular_values, Vt = np.linalg.svd(jacobian)
-    condition = (
-        singular_values[0] / singular_values[-1]
-        if singular_values[-1] > 0.0
-        else np.inf
-    )
-    info = dict(condition=condition, regularized=False, mu=np.nan, rank=np.nan)
-    if method == "none" or condition <= condition_threshold:
-        return -np.linalg.solve(jacobian, residual), info
-    info["regularized"] = True
-    if method == "levenberg_marquardt":
-        normal_matrix = np.dot(jacobian.T, jacobian)
-        size = len(residual)
-        mu = max(
-            np.sqrt(size * np.finfo(float).eps)
-            * np.linalg.norm(normal_matrix, 1),
-            (singular_values[0] / condition_threshold) ** 2,
-        )
-        info["mu"] = mu
-        step = -np.linalg.solve(
-            normal_matrix + mu * np.identity(size),
-            np.dot(jacobian.T, residual),
-        )
-    else:
-        kept = singular_values >= singular_values[0] / condition_threshold
-        info["rank"] = int(np.count_nonzero(kept))
-        step = -np.dot(
-            Vt[kept].T, np.dot(U[:, kept].T, residual) / singular_values[kept]
-        )
-    return step, info
 
 
 def excision_move(previous_id_params: Dict, id_params: Dict) -> float:
@@ -3524,66 +3451,6 @@ def control_id(
             f" within the noise {BROYDEN_RESIDUAL_NOISE:g}."
         )
         return J + np.outer(w, scaled_step) / np.dot(scaled_step, scaled_step)
-
-    def dogleg_step(newton_step, gradient, active_jacobian, active, radius):
-        """Dogleg step of length at most 'radius' (Dennis & Schnabel, Sec.
-        6.4.2): the Newton step if it is that short, else the point at
-        distance 'radius' on the path from 0 to the Cauchy point (the minimum
-        of the linear model along the steepest descent -gradient) and on to
-        the Newton step. All in scaled variables. Returns the step and whether
-        it is the Newton step."""
-        if np.linalg.norm(newton_step) <= radius:
-            return newton_step, True
-        gradient_image = np.dot(active_jacobian, gradient[active])
-        cauchy_step = (
-            -np.dot(gradient, gradient)
-            / np.dot(gradient_image, gradient_image)
-            * gradient
-        )
-        if np.linalg.norm(cauchy_step) >= radius:
-            return -radius / np.linalg.norm(gradient) * gradient, False
-        # The point s = cauchy + tau (newton - cauchy) with |s| = radius
-        difference = newton_step - cauchy_step
-        a = np.dot(difference, difference)
-        b = 2.0 * np.dot(cauchy_step, difference)
-        c = np.dot(cauchy_step, cauchy_step) - radius**2
-        tau = (-b + np.sqrt(b**2 - 4.0 * a * c)) / (2.0 * a)
-        return cauchy_step + tau * difference, False
-
-    def backtrack(line_search, f_after):
-        """Next fraction alpha of the line search after a trial at alpha with
-        'f_after' failed the sufficient decrease: the minimum of a quadratic
-        (first backtrack) or cubic (later ones) model of f(alpha), kept in
-        [0.1, 0.5] times the last alpha (Numerical Recipes 3e, routine
-        'lnsrch')."""
-        alpha, slope = line_search["alpha"], line_search["slope"]
-        f_before = line_search["f_before"]
-        if line_search["previous"] is None:
-            next_alpha = -slope / (2.0 * (f_after - f_before - slope))
-        else:
-            previous_alpha, previous_f = line_search["previous"]
-            rhs1 = f_after - f_before - alpha * slope
-            rhs2 = previous_f - f_before - previous_alpha * slope
-            a = (rhs1 / alpha**2 - rhs2 / previous_alpha**2) / (
-                alpha - previous_alpha
-            )
-            b = (
-                -previous_alpha * rhs1 / alpha**2
-                + alpha * rhs2 / previous_alpha**2
-            ) / (alpha - previous_alpha)
-            if a == 0.0:
-                next_alpha = -slope / (2.0 * b)
-            else:
-                discriminant = b**2 - 3.0 * a * slope
-                if discriminant < 0.0:
-                    next_alpha = 0.5 * alpha
-                elif b <= 0.0:
-                    next_alpha = (-b + np.sqrt(discriminant)) / (3.0 * a)
-                else:
-                    next_alpha = -slope / (b + np.sqrt(discriminant))
-            next_alpha = min(next_alpha, 0.5 * alpha)
-        line_search["previous"] = (alpha, f_after)
-        line_search["alpha"] = max(next_alpha, 0.1 * alpha)
 
     def final_convergence_test(control_run_dir):
         """Check the polynomial order that the control loop used, at the

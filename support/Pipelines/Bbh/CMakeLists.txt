@@ -11,6 +11,7 @@ spectre_python_add_module(
   ControlId.py
   EccentricityControl.py
   FindHorizon.py
+  Globalization.py
   InitialData.py
   InitialData.yaml
   Inspiral.py
@@ -18,7 +19,6 @@ spectre_python_add_module(
   PostprocessId.py
   Ringdown.py
   Ringdown.yaml
-  TrustRegion.py
 )
 
 # Create a target to compile all executables for this pipeline
