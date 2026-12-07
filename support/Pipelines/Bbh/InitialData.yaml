@@ -84,6 +84,9 @@ Next:
 {% if control_trust_region_internal_doubling | default(False) %}
     control_trust_region_internal_doubling: True
 {% endif %}
+{% if control_trust_region_step | default("dogleg") != "dogleg" %}
+    control_trust_region_step: {{ control_trust_region_step }}
+{% endif %}
 {% if control_initial_finite_difference | default(False) %}
     control_initial_finite_difference: True
 {% endif %}

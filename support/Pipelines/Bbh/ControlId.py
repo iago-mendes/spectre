@@ -23,6 +23,7 @@ from spectre.Pipelines.Bbh.InitialData import (
     generate_id,
     id_parameters,
 )
+from spectre.Pipelines.Bbh.TrustRegion import hook_step
 from spectre.support.DirectoryStructure import Segment, list_segments
 
 logger = logging.getLogger(__name__)
@@ -98,6 +99,10 @@ TRUST_REGION_GROW_FACTOR = 2.0
 TRUST_REGION_DOUBLING_AGREEMENT = 0.1
 # ... if the radius is at most this fraction of the largest step
 TRUST_REGION_DOUBLING_MAX_RADIUS_FRACTION = 0.99
+# Steps of the trust region (option 'trust_region_step', see 'control_id')
+TrustRegionStep = Literal["dogleg", "hook"]
+TRUST_REGION_STEPS: List[TrustRegionStep] = ["dogleg", "hook"]
+DEFAULT_TRUST_REGION_STEP: TrustRegionStep = "dogleg"
 # Default longest step in scaled free data, as Numerical Recipes' 'newt':
 # this factor times max(|u|, number of free data)
 DEFAULT_MAX_STEP_FACTOR = 100.0
@@ -195,6 +200,10 @@ GLOBALIZATION_LEGEND = [
     # 2: the last trial at a doubled radius (accepted: it is the iterate;
     # rejected: the kept step before it is the iterate)
     "InternalDoubling",
+    # Appended later: option 'trust_region_step' (index in
+    # TRUST_REGION_STEPS), and the mu of a hook step (else NaN)
+    "TrustRegionStep",
+    "HookMu",
 ]
 # Columns of 'Globalization.dat' before the finite-difference fallback
 LEGACY_GLOBALIZATION_COLUMNS = 16
@@ -1351,6 +1360,7 @@ RESTART_OPTIONS = {
     "max_step": "control_max_step",
     "globalization_fallback": "control_globalization_fallback",
     "uphill_detection": "control_uphill_detection",
+    "trust_region_step": "control_trust_region_step",
     "near_singular_step": "control_near_singular_step",
     "condition_threshold": "control_condition_threshold",
     # Acts on the seeding of the solves after the restart iteration only (the
@@ -1368,6 +1378,7 @@ RESTART_OPTIONS_IN_TEMPLATE = {
     "control_max_step",
     "control_globalization_fallback",
     "control_uphill_detection",
+    "control_trust_region_step",
     "control_near_singular_step",
     "control_condition_threshold",
     "numeric_initial_guess_max_control_residual",
@@ -1511,6 +1522,7 @@ def _restart_control_options(
         "control_trust_region_internal_doubling": (
             "trust_region_internal_doubling"
         ),
+        "control_trust_region_step": "trust_region_step",
         "control_initial_finite_difference": "initial_finite_difference",
         "control_near_singular_step": "near_singular_step",
         "control_condition_threshold": "condition_threshold",
@@ -1564,6 +1576,7 @@ def _restart_control_options(
         max_step=None,
         globalization_fallback=DEFAULT_GLOBALIZATION_FALLBACK,
         uphill_detection=False,
+        trust_region_step=DEFAULT_TRUST_REGION_STEP,
         near_singular_step=DEFAULT_NEAR_SINGULAR_STEP,
         condition_threshold=None,
         numeric_initial_guess_max_control_residual=None,
@@ -1854,6 +1867,7 @@ def restart_control_id(
                     "globalization",
                     "max_step",
                     "globalization_fallback",
+                    "trust_region_step",
                     "near_singular_step",
                     "condition_threshold",
                     "numeric_initial_guess_max_control_residual",
@@ -2002,6 +2016,7 @@ def control_id(
     ),
     uphill_detection: bool = False,
     trust_region_internal_doubling: bool = False,
+    trust_region_step: TrustRegionStep = DEFAULT_TRUST_REGION_STEP,
     initial_finite_difference: bool = False,
     near_singular_step: NearSingularStep = DEFAULT_NEAR_SINGULAR_STEP,
     condition_threshold: Optional[float] = None,
@@ -2226,6 +2241,10 @@ def control_id(
         iteration, so a radius that collapsed takes as many iterations to
         recover as doublings it needs. Needs the 'trust_region'.
         (Default: False)
+      trust_region_step: The step of the 'trust_region' when the Newton step
+        is longer than Delta: 'dogleg' (above), or 'hook' (see
+        'TrustRegion.hook_step'), whose mu is recorded in the 'HookMu' column
+        of 'Globalization.dat'. Needs the 'trust_region'. (Default: 'dogleg')
       initial_finite_difference: Before the first step of the loop, recompute
         the columns of the initial Jacobian that dominate its Newton step by
         finite differences, as the 'finite_difference' fallback does for a
@@ -2418,6 +2437,13 @@ def control_id(
     assert not trust_region_internal_doubling or (
         globalization == "trust_region"
     ), "The 'trust_region_internal_doubling' needs the 'trust_region'."
+    assert trust_region_step in TRUST_REGION_STEPS, (
+        f"Unknown trust-region step '{trust_region_step}'. Choose from"
+        f" {TRUST_REGION_STEPS}."
+    )
+    assert trust_region_step == DEFAULT_TRUST_REGION_STEP or (
+        globalization == "trust_region"
+    ), "The 'trust_region_step' needs the 'trust_region'."
     assert not initial_finite_difference or (
         globalization != "none"
     ), "The 'initial_finite_difference' needs a 'globalization'."
@@ -2477,6 +2503,8 @@ def control_id(
         globalization_options["control_uphill_detection"] = True
     if trust_region_internal_doubling:
         globalization_options["control_trust_region_internal_doubling"] = True
+    if trust_region_step != DEFAULT_TRUST_REGION_STEP:
+        globalization_options["control_trust_region_step"] = trust_region_step
     if initial_finite_difference:
         globalization_options["control_initial_finite_difference"] = True
     if near_singular_step != DEFAULT_NEAR_SINGULAR_STEP:
@@ -3306,6 +3334,7 @@ def control_id(
                 uphill_detection,
                 near_singular_step,
                 resolved_condition_threshold,
+                trust_region_step,
             )
         recorded = recorded_data.get("Globalization")
         if recorded is None or recorded.size == 0:
@@ -3319,6 +3348,7 @@ def control_id(
                 previous.get("near_singular_step", near_singular_step),
                 previous.get("condition_threshold", condition_threshold)
                 or DEFAULT_CONDITION_THRESHOLD,
+                previous.get("trust_region_step", trust_region_step),
             )
         rows = recorded[recorded[:, 0] == step_solve]
         if len(rows) == 0:
@@ -3330,6 +3360,7 @@ def control_id(
                 False,
                 DEFAULT_NEAR_SINGULAR_STEP,
                 DEFAULT_CONDITION_THRESHOLD,
+                DEFAULT_TRUST_REGION_STEP,
             )
         row = dict(zip(GLOBALIZATION_LEGEND, rows[0]))
         return (
@@ -3340,6 +3371,7 @@ def control_id(
             bool(row.get("UphillDetection", 0.0)),
             NEAR_SINGULAR_STEPS[int(row.get("NearSingularStep", 0))],
             float(row.get("ConditionThreshold", DEFAULT_CONDITION_THRESHOLD)),
+            TRUST_REGION_STEPS[int(row.get("TrustRegionStep", 0))],
         )
 
     def constrain_step(Delta_u):
@@ -3428,8 +3460,8 @@ def control_id(
                 )
             check_replay("StepSizeConstraints", step_solve - 1, step_size_row)
         elif replaying(step_solve - 1) and (
-            [method_of(step_solve)[i] for i in (0, 2, 5, 6)]
-            == [method_of(step_solve - 1)[i] for i in (0, 2, 5, 6)]
+            [method_of(step_solve)[i] for i in (0, 2, 5, 6, 7)]
+            == [method_of(step_solve - 1)[i] for i in (0, 2, 5, 6, 7)]
         ):
             # The first new step: its alphas (of every constraint, enforced
             # or not) are computed from the replayed state, so they are the
@@ -3821,7 +3853,10 @@ def control_id(
                 detect_uphill,
                 near_singular_method,
                 near_singular_threshold,
+                trust_region_step_method,
             ) = method_of(solve + 1)
+            # The mu of a hook step (see 'trust_region_step')
+            hook_mu = np.nan
             if probes:
                 # A finite-difference solve: one column of the Jacobian
                 j, step = probes.pop(0)
@@ -3892,6 +3927,8 @@ def control_id(
                         np.nan,
                         np.nan,
                         0.0,
+                        TRUST_REGION_STEPS.index(trust_region_step_method),
+                        np.nan,
                     ]
                 )
                 pending_jacobian_row = True
@@ -4022,9 +4059,23 @@ def control_id(
                             )
                         logger.info(f"Initial trust radius: {trust_radius:e}.")
                     radius = trust_radius
-                    offered_step, is_newton_step = dogleg_step(
-                        newton_step, gradient, active_jacobian, active, radius
-                    )
+                    if trust_region_step_method == "hook":
+                        offered_step, is_newton_step, hook_mu = hook_step(
+                            newton_step,
+                            active_jacobian,
+                            scaled_F[active],
+                            active,
+                            radius,
+                            near_singular,
+                        )
+                    else:
+                        offered_step, is_newton_step = dogleg_step(
+                            newton_step,
+                            gradient,
+                            active_jacobian,
+                            active,
+                            radius,
+                        )
                 Delta_u, alpha, binding, alphas, step_size_row = constrain_step(
                     offered_step * u_scale
                 )
@@ -4261,6 +4312,8 @@ def control_id(
                         near_singular["mu"],
                         near_singular["rank"],
                         internal_doubling,
+                        TRUST_REGION_STEPS.index(trust_region_step_method),
+                        hook_mu,
                     ]
                 )
 
@@ -4468,6 +4521,11 @@ def _restart_cli_scheduler_defaults():
         " to the initial approximation, or recompute the columns of the"
         " rejected step's dominant free data by finite differences."
     ),
+)
+@click.option(
+    "--trust-region-step",
+    type=click.Choice(TRUST_REGION_STEPS),
+    help="Step of the trust region after the restart: dogleg or hook.",
 )
 @click.option(
     "--uphill-detection",

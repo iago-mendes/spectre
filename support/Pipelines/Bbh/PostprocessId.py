@@ -20,12 +20,14 @@ from spectre.Pipelines.Bbh.ControlId import (
     DEFAULT_NEAR_SINGULAR_STEP,
     DEFAULT_RESIDUAL_TOLERANCE,
     DEFAULT_STEP_SIZE_CONSTRAINTS,
+    DEFAULT_TRUST_REGION_STEP,
     BroydenUpdate,
     Globalization,
     GlobalizationFallback,
     NearSingularStep,
     StepSizeConstraint,
     TargetParams,
+    TrustRegionStep,
     check_elliptic_solve_converged,
     control_id,
 )
@@ -64,6 +66,7 @@ def postprocess_id(
     ),
     control_uphill_detection: bool = False,
     control_trust_region_internal_doubling: bool = False,
+    control_trust_region_step: TrustRegionStep = DEFAULT_TRUST_REGION_STEP,
     control_initial_finite_difference: bool = False,
     control_near_singular_step: NearSingularStep = DEFAULT_NEAR_SINGULAR_STEP,
     control_condition_threshold: Optional[float] = None,
@@ -157,6 +160,8 @@ def postprocess_id(
         twice the radius with the same model after a step that the model
         predicted well (Dennis & Schnabel's internal doubling). See
         ControlId.py. (Default: False)
+      control_trust_region_step: Step of the 'trust_region', 'dogleg' or
+        'hook'. See ControlId.py. (Default: 'dogleg')
       control_initial_finite_difference: Before the first step, recompute
         the columns of the initial Jacobian that dominate its Newton step by
         finite differences. See ControlId.py. (Default: False)
@@ -312,6 +317,7 @@ def postprocess_id(
             trust_region_internal_doubling=(
                 control_trust_region_internal_doubling
             ),
+            trust_region_step=control_trust_region_step,
             initial_finite_difference=control_initial_finite_difference,
             near_singular_step=control_near_singular_step,
             condition_threshold=control_condition_threshold,

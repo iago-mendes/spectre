@@ -30,6 +30,7 @@ from spectre.Pipelines.Bbh.ControlId import (
     LEGACY_GLOBALIZATION_COLUMNS,
     MAX_EFFECTIVE_SPIN,
     NEAR_SINGULAR_STEPS,
+    TRUST_REGION_STEPS,
     UnconvergedSolveError,
     _convergence_errors,
     _convergence_test,
@@ -2176,6 +2177,91 @@ class TestGlobalization(unittest.TestCase):
         npt.assert_array_equal(column(rows, "Solve"), range(1, num_solves + 1))
         self.assertTrue(np.all(np.isin(doubling, [0.0, 1.0, 2.0])))
 
+    def test_trust_region_hook_step(self):
+        # The hook step needs the trust region (checked before any solve)
+        with self.assertRaisesRegex(AssertionError, "needs the 'trust_region'"):
+            control_id(
+                id_input_file_path=self.test_dir / "InitialData.yaml",
+                control_params=SEEDING_CONTROL_PARAMS,
+                globalization="line_search",
+                trust_region_step="hook",
+            )
+        # The dogleg is the default, and naming it changes nothing
+        dogleg = self.run_control("dogleg", globalization="trust_region")
+        rows = dogleg["Globalization"]
+        npt.assert_array_equal(
+            column(rows, "TrustRegionStep"), TRUST_REGION_STEPS.index("dogleg")
+        )
+        self.assertTrue(np.all(np.isnan(column(rows, "HookMu"))))
+        self.run_control(
+            "explicit_dogleg",
+            globalization="trust_region",
+            trust_region_step="dogleg",
+        )
+        for name, table in dogleg.items():
+            npt.assert_array_equal(self.tables[name], table, name)
+        # Measured masses that mix the two holes, so that the dogleg's path
+        # bends and the hook step differs from it
+        jacobian = np.array([[0.8, 0.4], [0.2, 1.0]])
+        mixed_masses = lambda mass_a, mass_b: tuple(
+            saturating_mass(jacobian @ np.array([mass_a, mass_b]))
+        )
+        for step in TRUST_REGION_STEPS:
+            tables = self.run_control(
+                f"mixed_{step}",
+                measured_masses=mixed_masses,
+                globalization="trust_region",
+                trust_region_step=step,
+            )
+            self.assertLess(np.max(np.abs(tables["Residuals"][-1])), 1.0e-8)
+        tables = self.tables
+        rows = tables["Globalization"]
+        npt.assert_array_equal(
+            column(rows, "TrustRegionStep"), TRUST_REGION_STEPS.index("hook")
+        )
+        # Every hook step that is not the Newton step has length Delta (before
+        # the step-size constraints), and solves
+        # (J^T J + mu I) s = -J^T F with mu > 0 in scaled variables
+        u_scale = tables["ControlScales"][0][:8]
+        f_scale = tables["ControlScales"][0][8:]
+        alphas = tables["StepSizeConstraints"][:, 3]
+        accepted = column(rows, "Accepted") == 1.0
+        hook_rows = np.flatnonzero(np.isfinite(column(rows, "HookMu")))
+        self.assertGreater(len(hook_rows), 0)
+        checked = 0
+        current = 0
+        for row in range(len(rows)):
+            solve = int(column(rows, "Solve")[row])
+            if row in hook_rows:
+                mu = column(rows, "HookMu")[row]
+                self.assertGreater(mu, 0.0)
+                step = (
+                    tables["FreeData"][solve] - tables["FreeData"][current]
+                ) / u_scale
+                if alphas[solve - 1] == 1.0:
+                    npt.assert_allclose(
+                        np.linalg.norm(step),
+                        column(rows, "TrustRadius")[row],
+                        rtol=1.0e-9,
+                    )
+                J = tables["Jacobian"][solve - 1].reshape(8, 8)
+                F = tables["Residuals"][current] / f_scale
+                npt.assert_allclose(
+                    (J.T @ J + mu * np.identity(8)) @ step / alphas[solve - 1],
+                    -J.T @ F,
+                    atol=1.0e-9 * np.linalg.norm(J.T @ F),
+                )
+                # The hook minimizes the linear model in the trust region, so
+                # it predicts at least the dogleg's reduction of f
+                self.assertLessEqual(
+                    column(rows, "FModel")[row],
+                    0.5 * np.sum((F + J @ step) ** 2) * (1.0 + 1.0e-12),
+                )
+                checked += 1
+            if accepted[row]:
+                current = solve
+        self.assertEqual(checked, len(hook_rows))
+
     def test_initial_finite_difference(self):
         # The option needs a globalization (checked before any solve)
         with self.assertRaisesRegex(AssertionError, "needs a 'globalization'"):
@@ -2499,6 +2585,13 @@ def mock_restart_generate_id(
             ),
             P=polynomial_order,
             globalization=kwargs.get("control_globalization", "none"),
+            # Only when it is set, so that the calls of loops without it
+            # compare equal
+            **(
+                {"trust_region_step": kwargs["control_trust_region_step"]}
+                if "control_trust_region_step" in kwargs
+                else {}
+            ),
             **{
                 key: np.asarray(value, dtype=float).tolist()
                 for key, value in free_data.items()
@@ -2694,6 +2787,9 @@ class TestRestartControlId(unittest.TestCase):
                     ),
                     trust_region_internal_doubling=next_with.get(
                         "control_trust_region_internal_doubling", False
+                    ),
+                    trust_region_step=next_with.get(
+                        "control_trust_region_step", "dogleg"
                     ),
                     initial_finite_difference=next_with.get(
                         "control_initial_finite_difference", False
@@ -3339,6 +3435,66 @@ class TestRestartControlId(unittest.TestCase):
             self.assertEqual(
                 Path(restart_last_run_dir).name, Path(last_run_dir).name
             )
+
+    def test_restart_with_hook_step(self):
+        # A loop with the trust region's hook step, restarted from every solve,
+        # reproduces itself
+        mock_restart_measured_params.mass = saturating_mass
+        id_dir, calls, last_run_dir = self.run_control(
+            "Uninterrupted",
+            initial_conformal_mass=SATURATING_INITIAL_CONFORMAL_MASS,
+            control_globalization="trust_region",
+            control_trust_region_step="hook",
+        )
+        rows = read_control_params(id_dir)["Globalization.dat"]
+        npt.assert_array_equal(
+            column(rows, "TrustRegionStep"), TRUST_REGION_STEPS.index("hook")
+        )
+        for restart_iteration in range(len(calls)):
+            restart_dir, restart_calls, restart_last_run_dir = self.restart(
+                id_dir,
+                f"Restart{restart_iteration}",
+                restart_iteration=restart_iteration,
+            )
+            self.assertEqual(
+                without_globs(restart_calls),
+                without_globs(calls[restart_iteration:]),
+            )
+            self.assertSameControlParams(restart_dir, id_dir)
+            self.assertEqual(
+                Path(restart_last_run_dir).name, Path(last_run_dir).name
+            )
+        # A dogleg loop restarted with the hook step replays its dogleg steps
+        # and takes hook steps after the restart iteration
+        dogleg_dir, dogleg_calls, _ = self.run_control(
+            "Dogleg",
+            initial_conformal_mass=SATURATING_INITIAL_CONFORMAL_MASS,
+            control_globalization="trust_region",
+        )
+        restart_iteration = 3
+        restart_dir, restart_calls, _ = self.restart(
+            dogleg_dir,
+            "DoglegToHook",
+            restart_iteration=restart_iteration,
+            trust_region_step="hook",
+        )
+        dogleg_rows = read_control_params(dogleg_dir)["Globalization.dat"]
+        restart_rows = read_control_params(restart_dir)["Globalization.dat"]
+        npt.assert_array_equal(
+            restart_rows[:restart_iteration], dogleg_rows[:restart_iteration]
+        )
+        npt.assert_array_equal(
+            column(restart_rows, "TrustRegionStep")[restart_iteration:],
+            TRUST_REGION_STEPS.index("hook"),
+        )
+        self.assertEqual(
+            {call["trust_region_step"] for call in restart_calls}, {"hook"}
+        )
+        record = yaml.safe_load((restart_dir / "Restart.yaml").read_text())
+        self.assertEqual(
+            record["changed_options"],
+            {"control_trust_region_step": {"old": "dogleg", "new": "hook"}},
+        )
 
     def test_restart_with_initial_finite_difference(self):
         # A loop that measured columns of its initial Jacobian, restarted from
