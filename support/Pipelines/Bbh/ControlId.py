@@ -1684,8 +1684,9 @@ def restart_control_id(
     'restart_iteration', ends the control loop there and runs only the
     convergence test after it (see 'run_convergence_tests' in 'control_id'),
     at the free data of the last accepted solve up to there. This measures
-    how well a loop that stopped without converging is resolved. The previous
-    loop must have run with 'run_convergence_tests'.
+    how well a loop that stopped without converging is resolved. A previous
+    loop without 'run_convergence_tests' gets the final test at the polynomial
+    order of its control runs.
 
     With 'dry_run', the restart replays and checks the previous loop, renders
     the input file of its first solve (and checks it with the executable's
@@ -1725,10 +1726,15 @@ def restart_control_id(
     )
     if final_test_only:
         if not control_options.get("run_convergence_tests", False):
-            raise ValueError(
-                "The previous loop ran without convergence tests, so a restart"
-                " can't run only its final convergence test."
+            # The final test runs at the polynomial order of the previous
+            # loop's control runs, which the restart reads from them, so no
+            # test before the control loop runs
+            logger.info(
+                "The previous loop ran without convergence tests: the restart"
+                " runs only the final one, at the polynomial order of its"
+                " control runs."
             )
+            control_options["run_convergence_tests"] = True
         if "max_iterations" in overrides:
             raise ValueError(
                 "A restart that runs only the final convergence test does no"

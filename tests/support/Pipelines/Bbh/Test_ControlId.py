@@ -3045,15 +3045,41 @@ class TestRestartControlId(unittest.TestCase):
         self.assertTrue((restart_dir / "ConvergenceTest" / "Final").is_dir())
         record = yaml.safe_load((restart_dir / "Restart.yaml").read_text())
         self.assertTrue(record["final_test_only"])
-        # A loop without convergence tests has no final test to run
-        no_tests_dir, _, _ = self.run_control("NoTests")
-        with self.assertRaisesRegex(ValueError, "without convergence tests"):
-            self.restart(
-                no_tests_dir,
-                "NoTestsFinalTestOnly",
-                restart_iteration=restart_iteration,
-                final_test_only=True,
+        # A loop without convergence tests gets the final test at the
+        # polynomial order of its control runs, and no test before the loop
+        no_tests_dir, no_tests_calls, _ = self.run_control("NoTests")
+        self.assertFalse(
+            any(call["name"].startswith("P") for call in no_tests_calls)
+        )
+        control_orders = {call["P"] for call in no_tests_calls}
+        self.assertEqual(len(control_orders), 1)
+        restart_dir, restart_calls, last_run_dir = self.restart(
+            no_tests_dir,
+            "NoTestsFinalTestOnly",
+            restart_iteration=restart_iteration,
+            final_test_only=True,
+        )
+        self.assertGreater(len(restart_calls), 0)
+        self.assertTrue(
+            all(call["name"].startswith("P") for call in restart_calls)
+        )
+        test_orders = [call["P"] for call in restart_calls]
+        self.assertNotIn(control_orders.pop(), test_orders)
+        self.assertEqual(test_orders, sorted(test_orders))
+        self.assertTrue((restart_dir / "ConvergenceTest" / "Final").is_dir())
+        self.assertFalse((restart_dir / "ConvergenceTest" / "Initial").exists())
+        free_data = read_control_params(no_tests_dir)["FreeData.dat"][
+            restart_iteration
+        ]
+        for call in restart_calls:
+            npt.assert_allclose(
+                [call["conformal_mass_a"], call["conformal_mass_b"]],
+                free_data[:2],
+                rtol=1.0e-14,
             )
+        self.assertIn(
+            "FinalConvergenceTest.dat", read_control_params(restart_dir)
+        )
 
     def test_restart_after_crash_in_initial_convergence_test(self):
         mock_restart_measured_params.order_error = 10.0
