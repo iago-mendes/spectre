@@ -1418,6 +1418,65 @@ void test_numeric_eigensystem_matches_analytic(
   }
 }
 
+// Two degenerate clusters on a face. The averaged field is along the normal
+// and the averaged velocity too, with the Alfven speed below the sound speed,
+// so the slow and Alfven waves coincide on each side of the entropy wave:
+// two clusters, at v_n -+ the Alfven speed. `Separation` separates their jumps
+// with one product of the flux Jacobian, and `SameSignSum` takes their
+// weighted sum without the separation where both speeds have the same sign.
+// Both must give the correction of the numerical eigensystem at that point,
+// which has a valid basis for each cluster.
+void test_two_cluster_methods_match_numeric_eigensystem(
+    const EquationsOfState::EquationOfState<true, 3>& equation_of_state,
+    const double adiabatic_index, const double normal_velocity) {
+  CAPTURE(normal_velocity);
+  const auto state_int =
+      make_state(1.0, 1.0, {{normal_velocity + 0.1, 0.1, -0.2}},
+                 {{0.3, 0.1, -0.05}}, adiabatic_index, 1);
+  const auto state_ext =
+      make_state(4.0, 0.2, {{normal_velocity - 0.1, -0.1, 0.2}},
+                 {{0.3, -0.1, 0.05}}, adiabatic_index, 1);
+  const std::array<double, 3> normal{{1.0, 0.0, 0.0}};
+  const auto none = hllem_correction(
+      bc::Hllem{bc::HllemWaves::None, 1.0e-10, 1.0e-30, 1.0e-8}, state_int,
+      state_ext, equation_of_state, normal);
+  double scale = 0.0;
+  for (size_t n = 0; n < 10; ++n) {
+    scale = std::max(scale, std::abs(gsl::at(none, n)));
+  }
+  for (const auto waves : {bc::HllemWaves::All, bc::HllemWaves::ContactSlow,
+                           bc::HllemWaves::ContactAlfven}) {
+    CAPTURE(waves);
+    const auto numeric = hllem_correction(
+        bc::Hllem{waves, 1.0e-10, 1.0e-30, 1.0e-8, false,
+                  bc::HllemTwoClusterMethod::NumericEigensystem},
+        state_int, state_ext, equation_of_state, normal);
+    double restored = 0.0;
+    for (size_t n = 0; n < 10; ++n) {
+      restored =
+          std::max(restored, std::abs(gsl::at(numeric, n) - gsl::at(none, n)));
+    }
+    CAPTURE(scale);
+    CAPTURE(restored);
+    CHECK(restored > 1.0e-3 * scale);
+    for (const auto method : {bc::HllemTwoClusterMethod::Separation,
+                              bc::HllemTwoClusterMethod::SameSignSum}) {
+      CAPTURE(method);
+      const auto separated = hllem_correction(
+          bc::Hllem{waves, 1.0e-10, 1.0e-30, 1.0e-8, false, method}, state_int,
+          state_ext, equation_of_state, normal);
+      double difference = 0.0;
+      for (size_t n = 0; n < 10; ++n) {
+        CHECK(std::isfinite(gsl::at(separated, n)));
+        difference = std::max(
+            difference, std::abs(gsl::at(separated, n) - gsl::at(numeric, n)));
+      }
+      CAPTURE(difference);
+      CHECK(difference < 1.0e-12 * scale);
+    }
+  }
+}
+
 // The complementary projection restores only the fluid subspace. In flat
 // space the B_n and phi rows of the flux Jacobian couple only to each other
 // (the GLM waves), so every fluid right eigenvector has zero B_n and phi
@@ -1840,7 +1899,8 @@ SPECTRE_TEST_CASE("Unit.GrMhd.ValenciaDivClean.BoundaryCorrections.Hllem",
           "  DegeneracyTolerance: 1.0e-4\n"
           "  MagneticFieldMagnitudeForHydro: 1.0e-30\n"
           "  LightSpeedDensityCutoff: 1.0e-8\n"
-          "  NumericEigensystem: false\n");
+          "  NumericEigensystem: false\n"
+          "  TwoClusterMethod: NumericEigensystem\n");
   TestHelpers::evolution::dg::test_boundary_correction_conservation<system>(
       make_not_null(&gen), dynamic_cast<const bc::Hllem&>(*hllem),
       Mesh<2>{5, Spectral::Basis::Legendre, Spectral::Quadrature::Gauss},
@@ -1856,7 +1916,8 @@ SPECTRE_TEST_CASE("Unit.GrMhd.ValenciaDivClean.BoundaryCorrections.Hllem",
           "  DegeneracyTolerance: 1.0e-4\n"
           "  MagneticFieldMagnitudeForHydro: 1.0e-30\n"
           "  LightSpeedDensityCutoff: 1.0e-8\n"
-          "  NumericEigensystem: false\n");
+          "  NumericEigensystem: false\n"
+          "  TwoClusterMethod: NumericEigensystem\n");
   CHECK_FALSE(dynamic_cast<const bc::Hllem&>(*hllem_none) !=
               bc::Hllem{bc::HllemWaves::None, 1.0e-4, 1.0e-30, 1.0e-8});
   CHECK(bc::Hllem{bc::HllemWaves::None, 1.0e-10, 1.0e-30, 1.0e-8} !=
@@ -1872,7 +1933,8 @@ SPECTRE_TEST_CASE("Unit.GrMhd.ValenciaDivClean.BoundaryCorrections.Hllem",
           "  DegeneracyTolerance: 1.0e-4\n"
           "  MagneticFieldMagnitudeForHydro: 1.0e-30\n"
           "  LightSpeedDensityCutoff: 1.0e-8\n"
-          "  NumericEigensystem: false\n");
+          "  NumericEigensystem: false\n"
+          "  TwoClusterMethod: NumericEigensystem\n");
   CHECK_FALSE(dynamic_cast<const bc::Hllem&>(*hllem_slow) !=
               bc::Hllem{bc::HllemWaves::Slow, 1.0e-4, 1.0e-30, 1.0e-8});
   const auto hllem_alfven =
@@ -1883,7 +1945,8 @@ SPECTRE_TEST_CASE("Unit.GrMhd.ValenciaDivClean.BoundaryCorrections.Hllem",
           "  DegeneracyTolerance: 1.0e-4\n"
           "  MagneticFieldMagnitudeForHydro: 1.0e-30\n"
           "  LightSpeedDensityCutoff: 1.0e-8\n"
-          "  NumericEigensystem: false\n");
+          "  NumericEigensystem: false\n"
+          "  TwoClusterMethod: NumericEigensystem\n");
   CHECK_FALSE(dynamic_cast<const bc::Hllem&>(*hllem_alfven) !=
               bc::Hllem{bc::HllemWaves::Alfven, 1.0e-4, 1.0e-30, 1.0e-8});
   for (const auto other :
@@ -1931,6 +1994,26 @@ SPECTRE_TEST_CASE("Unit.GrMhd.ValenciaDivClean.BoundaryCorrections.Hllem",
         *pair_eos, {{1.0, 0.0, 0.0}});
     test_complementary_projection_keeps_glm_on_hll(*pair_eos,
                                                    pair_adiabatic_index);
+    // cluster speeds of opposite signs, and both positive
+    test_two_cluster_methods_match_numeric_eigensystem(
+        *pair_eos, pair_adiabatic_index, 0.0);
+    test_two_cluster_methods_match_numeric_eigensystem(
+        *pair_eos, pair_adiabatic_index, 0.5);
+    const auto separation_from_yaml =
+        TestHelpers::test_factory_creation<evolution::BoundaryCorrection,
+                                           bc::Hllem>(
+            "Hllem:\n"
+            "  WavesToRestore: All\n"
+            "  DegeneracyTolerance: 1.0e-10\n"
+            "  MagneticFieldMagnitudeForHydro: 1.0e-30\n"
+            "  LightSpeedDensityCutoff: 1.0e-8\n"
+            "  NumericEigensystem: false\n"
+            "  TwoClusterMethod: Separation\n");
+    CHECK(dynamic_cast<const bc::Hllem&>(*separation_from_yaml) ==
+          bc::Hllem{bc::HllemWaves::All, 1.0e-10, 1.0e-30, 1.0e-8, false,
+                    bc::HllemTwoClusterMethod::Separation});
+    CHECK(dynamic_cast<const bc::Hllem&>(*separation_from_yaml) !=
+          bc::Hllem{bc::HllemWaves::All, 1.0e-10, 1.0e-30, 1.0e-8});
     const auto guarded_from_yaml =
         TestHelpers::test_factory_creation<evolution::BoundaryCorrection,
                                            bc::Hllem>(
@@ -1939,7 +2022,8 @@ SPECTRE_TEST_CASE("Unit.GrMhd.ValenciaDivClean.BoundaryCorrections.Hllem",
             "  DegeneracyTolerance: 1.0e-10\n"
             "  MagneticFieldMagnitudeForHydro: 1.0e-30\n"
             "  LightSpeedDensityCutoff: 1.0e-8\n"
-            "  NumericEigensystem: false\n");
+            "  NumericEigensystem: false\n"
+            "  TwoClusterMethod: NumericEigensystem\n");
     CHECK_FALSE(dynamic_cast<const bc::Hllem&>(*guarded_from_yaml) !=
                 bc::Hllem{bc::HllemWaves::All, 1.0e-10, 1.0e-30, 1.0e-8});
   }

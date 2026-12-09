@@ -67,6 +67,19 @@ std::ostream& operator<<(std::ostream& os, const HllemWaves waves) {
   }
 }
 
+std::ostream& operator<<(std::ostream& os, const HllemTwoClusterMethod method) {
+  switch (method) {
+    case HllemTwoClusterMethod::NumericEigensystem:
+      return os << "NumericEigensystem";
+    case HllemTwoClusterMethod::Separation:
+      return os << "Separation";
+    case HllemTwoClusterMethod::SameSignSum:
+      return os << "SameSignSum";
+    default:
+      ERROR("Unknown HllemTwoClusterMethod");
+  }
+}
+
 namespace {
 // Indices (MhdSpeed enum order) of the internal waves the anti-diffusion
 // restores. Contact=4 (Entropy), Alfven={2,6}, Slow={3,5}; the outer fast
@@ -363,12 +376,15 @@ Hllem::Hllem(const HllemWaves waves_to_restore,
              const double degeneracy_tolerance,
              const double magnetic_field_magnitude_for_hydro,
              const double light_speed_density_cutoff,
-             const bool numeric_eigensystem, const Options::Context& context)
+             const bool numeric_eigensystem,
+             const HllemTwoClusterMethod two_cluster_method,
+             const Options::Context& context)
     : waves_to_restore_(waves_to_restore),
       degeneracy_tolerance_(degeneracy_tolerance),
       magnetic_field_magnitude_for_hydro_(magnetic_field_magnitude_for_hydro),
       light_speed_density_cutoff_(light_speed_density_cutoff),
-      numeric_eigensystem_(numeric_eigensystem) {
+      numeric_eigensystem_(numeric_eigensystem),
+      two_cluster_method_(two_cluster_method) {
   if (not(degeneracy_tolerance_ >= 0.0)) {
     PARSE_ERROR(context, "DegeneracyTolerance must be non-negative, but is "
                              << degeneracy_tolerance_);
@@ -388,6 +404,7 @@ void Hllem::pup(PUP::er& p) {
   p | magnetic_field_magnitude_for_hydro_;
   p | light_speed_density_cutoff_;
   p | numeric_eigensystem_;
+  p | two_cluster_method_;
 }
 
 double Hllem::dg_package_data(
@@ -883,11 +900,20 @@ void Hllem::dg_boundary_terms(
   //    analytic eigenvectors can be singular (B_n -> 0, or B along n with
   //    c_s > v_A), the cluster's subspace is not. The divergence-cleaning
   //    component of dU_C is kept on the HLL flux.
-  //  - Two or more clusters on the face: the complement cannot separate them
-  //    without a basis for one (FMO, Remark 3), so the numerical eigensystem
-  //    of the flux Jacobian is used at that point; its degenerate families
-  //    come with valid bases, and each cluster is restored wave by wave with
-  //    the cluster's delta. Where that fails the point keeps the HLL flux.
+  //  - Two clusters on the face, with TwoClusterMethod Separation or
+  //    SameSignSum: the complement dU_deg = dU - sum_{k not in C_1, C_2}
+  //    r_k (l_k.dU)/(l_k.r_k) holds both clusters, and one product with the
+  //    flux Jacobian A (here alpha A - beta_n, as for the speeds) separates
+  //    them: dU_{C_1} = (A dU_deg - lambda_{C_2} dU_deg) /
+  //    (lambda_{C_1} - lambda_{C_2}), dU_{C_2} = dU_deg - dU_{C_1}. With
+  //    SameSignSum, where both clusters are restored and their speeds have
+  //    the same sign, the sum of the weighted jumps is taken without the
+  //    separation: dU_deg - A dU_deg / lambda_{L,R}.
+  //  - Otherwise, with two or more clusters on the face: the numerical
+  //    eigensystem of the flux Jacobian is used at that point; its degenerate
+  //    families come with valid bases, and each cluster is restored wave by
+  //    wave with the cluster's delta. Where that fails the point keeps the
+  //    HLL flux.
   // With NumericEigensystem every point uses the numerical eigensystem, and
   // every cluster is restored wave by wave. Where the fan is one-sided or
   // empty (lambda_- lambda_+ = 0) the coefficient is zero and the flux is
@@ -911,6 +937,9 @@ void Hllem::dg_boundary_terms(
   tnsr::i<DataVector, 9> point_speeds{size_t{1}};
   tnsr::ij<DataVector, 9> point_modes{size_t{1}};
   tnsr::IJ<DataVector, 9> point_projectors{size_t{1}};
+  // The flux Jacobian on the face (unit lapse, zero shift), computed the
+  // first time a point needs it.
+  std::optional<tnsr::iJ<DataVector, 9>> flux_jacobian{};
   for (size_t pt = 0; pt < num_points; ++pt) {
     if (coeff[pt] == 0.0) {
       continue;
@@ -940,7 +969,11 @@ void Hllem::dg_boundary_terms(
     std::array<std::array<double, 9>, 9> right{};
     std::array<std::array<double, 9>, 9> left{};
     bool numeric = numeric_eigensystem_;
-    if (multi_wave_clusters >= 2 and not numeric_eigensystem_) {
+    const bool separate_two_clusters =
+        multi_wave_clusters == 2 and not numeric_eigensystem_ and
+        two_cluster_method_ != HllemTwoClusterMethod::NumericEigensystem;
+    if (multi_wave_clusters >= 2 and not numeric_eigensystem_ and
+        not separate_two_clusters) {
       try {
         numerical_characteristics(
             make_not_null(&point_speeds), make_not_null(&point_modes),
@@ -985,6 +1018,86 @@ void Hllem::dg_boundary_terms(
       return ldu / lr;
     };
     std::array<double, 9> a{};
+    // The two clusters' jumps, by the first wave of each
+    std::array<std::array<double, 9>, 9> du_separated{};
+    bool same_sign_sum_done = false;
+    if (separate_two_clusters) {
+      if (not flux_jacobian.has_value()) {
+        flux_jacobian.emplace(num_points);
+        flux_jacobian_mhd(make_not_null(&flux_jacobian.value()), v_avg, b_avg,
+                          rho_avg, eps_avg, ye_avg, w_avg, enthalpy_avg,
+                          spatial_metric_avg, inv_spatial_metric_avg,
+                          unit_normal, equation_of_state);
+      }
+      // the two clusters: [start_1, end_1) and [start_2, end_2)
+      std::array<size_t, 2> starts{};
+      std::array<size_t, 2> ends{};
+      std::array<double, 2> cluster_speeds{};
+      std::array<bool, 2> cluster_restored{};
+      size_t cluster = 0;
+      for (size_t start = 0; start < 9;) {
+        size_t end = start + 1;
+        while (end < 9 and gsl::at(first, end) == start) {
+          ++end;
+        }
+        if (end - start > 1) {
+          gsl::at(starts, cluster) = start;
+          gsl::at(ends, cluster) = end;
+          bool restore = false;
+          double mean_speed = 0.0;
+          for (size_t k = start; k < end; ++k) {
+            restore = restore or gsl::at(restorable, k);
+            mean_speed += gsl::at(lam, k);
+          }
+          mean_speed /= static_cast<double>(end - start);
+          gsl::at(cluster_speeds, cluster) = mean_speed;
+          gsl::at(cluster_restored, cluster) =
+              restore and lm < mean_speed and mean_speed < lp;
+          ++cluster;
+        }
+        start = end;
+      }
+      // dU_deg: the jump without the waves outside the two clusters
+      std::array<double, 9> du_deg = du_pt;
+      for (size_t j = 0; j < 9; ++j) {
+        if ((j >= starts[0] and j < ends[0]) or
+            (j >= starts[1] and j < ends[1])) {
+          continue;
+        }
+        const double w = strength(j);
+        for (size_t n = 0; n < 9; ++n) {
+          gsl::at(du_deg, n) -= w * gsl::at(gsl::at(right, j), n);
+        }
+      }
+      // A dU_deg, with the lapse and shift as for the speeds
+      std::array<double, 9> a_du_deg{};
+      for (size_t m = 0; m < 9; ++m) {
+        double sum = 0.0;
+        for (size_t n = 0; n < 9; ++n) {
+          sum += flux_jacobian.value().get(m, n)[pt] * gsl::at(du_deg, n);
+        }
+        gsl::at(a_du_deg, m) = get(lapse_avg)[pt] * sum -
+                               get(shift_dot_normal)[pt] * gsl::at(du_deg, m);
+      }
+      if (two_cluster_method_ == HllemTwoClusterMethod::SameSignSum and
+          cluster_restored[0] and cluster_restored[1] and
+          cluster_speeds[0] * cluster_speeds[1] > 0.0) {
+        const double bound = cluster_speeds[0] < 0.0 ? lm : lp;
+        for (size_t n = 0; n < 8; ++n) {
+          gsl::at(a, n) += gsl::at(du_deg, n) - gsl::at(a_du_deg, n) / bound;
+        }
+        same_sign_sum_done = true;
+      } else {
+        for (size_t n = 0; n < 9; ++n) {
+          const double du_first =
+              (gsl::at(a_du_deg, n) - cluster_speeds[1] * gsl::at(du_deg, n)) /
+              (cluster_speeds[0] - cluster_speeds[1]);
+          gsl::at(gsl::at(du_separated, starts[0]), n) = du_first;
+          gsl::at(gsl::at(du_separated, starts[1]), n) =
+              gsl::at(du_deg, n) - du_first;
+        }
+      }
+    }
     for (size_t start = 0; start < 9;) {
       size_t end = start + 1;
       while (end < 9 and gsl::at(first, end) == start) {
@@ -1005,6 +1118,14 @@ void Hllem::dg_boundary_terms(
             const double w = delta * strength(k);
             for (size_t n = 0; n < 9; ++n) {
               gsl::at(a, n) += w * gsl::at(gsl::at(right, k), n);
+            }
+          }
+        } else if (separate_two_clusters) {
+          // The divergence-cleaning component is kept on the HLL flux, as
+          // for one cluster.
+          if (not same_sign_sum_done) {
+            for (size_t n = 0; n < 8; ++n) {
+              gsl::at(a, n) += delta * gsl::at(gsl::at(du_separated, start), n);
             }
           }
         } else {
@@ -1163,7 +1284,8 @@ bool operator==(const Hllem& lhs, const Hllem& rhs) {
          lhs.magnetic_field_magnitude_for_hydro_ ==
              rhs.magnetic_field_magnitude_for_hydro_ and
          lhs.light_speed_density_cutoff_ == rhs.light_speed_density_cutoff_ and
-         lhs.numeric_eigensystem_ == rhs.numeric_eigensystem_;
+         lhs.numeric_eigensystem_ == rhs.numeric_eigensystem_ and
+         lhs.two_cluster_method_ == rhs.two_cluster_method_;
 }
 bool operator!=(const Hllem& lhs, const Hllem& rhs) { return not(lhs == rhs); }
 
@@ -1202,4 +1324,25 @@ grmhd::ValenciaDivClean::BoundaryCorrections::HllemWaves Options::
                   << "\" to HllemWaves. Must be one of Contact, ContactAlfven, "
                      "ContactSlow, All, ContactAlfvenFast, AllWithFast, None, "
                      "Slow, or Alfven.");
+}
+
+template <>
+grmhd::ValenciaDivClean::BoundaryCorrections::HllemTwoClusterMethod
+Options::create_from_yaml<
+    grmhd::ValenciaDivClean::BoundaryCorrections::HllemTwoClusterMethod>::
+    create<void>(const Options::Option& options) {
+  namespace bc = grmhd::ValenciaDivClean::BoundaryCorrections;
+  const auto type_read = options.parse_as<std::string>();
+  if (type_read == "NumericEigensystem") {
+    return bc::HllemTwoClusterMethod::NumericEigensystem;
+  } else if (type_read == "Separation") {
+    return bc::HllemTwoClusterMethod::Separation;
+  } else if (type_read == "SameSignSum") {
+    return bc::HllemTwoClusterMethod::SameSignSum;
+  }
+  PARSE_ERROR(options.context(),
+              "Failed to convert \""
+                  << type_read
+                  << "\" to HllemTwoClusterMethod. Must be one of "
+                     "NumericEigensystem, Separation, or SameSignSum.");
 }

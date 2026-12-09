@@ -137,6 +137,42 @@ enum class HllemWaves {
 std::ostream& operator<<(std::ostream& os, HllemWaves waves);
 
 /*!
+ * \brief How `Hllem` restores the waves at a face point that holds two
+ * degenerate clusters.
+ *
+ * With \f$\Delta U_\mathrm{deg}\f$ the jump minus the parts of all waves
+ * outside the two clusters, \f$\mathbb{A}\f$ the flux Jacobian at the averaged
+ * state and \f$\lambda_{C_1}, \lambda_{C_2}\f$ the cluster speeds, the jumps
+ * of the clusters are
+ *
+ * \f{align*}{
+ * \Delta U_{C_1} &= \frac{\mathbb{A} \, \Delta U_\mathrm{deg}
+ *   - \lambda_{C_2} \Delta U_\mathrm{deg}}{\lambda_{C_1} - \lambda_{C_2}}, \\
+ * \Delta U_{C_2} &= \Delta U_\mathrm{deg} - \Delta U_{C_1}.
+ * \f}
+ *
+ * If both clusters are restored and their speeds have the same sign, the sum
+ * of their weighted jumps needs no separation:
+ *
+ * \f{align*}{
+ * \sum_C \delta(\lambda_C) \Delta U_C = \Delta U_\mathrm{deg}
+ *   - \frac{\mathbb{A} \, \Delta U_\mathrm{deg}}{\lambda_{L,R}},
+ * \f}
+ *
+ * where \f$\lambda_{L,R}\f$ is the fan's bound on that side.
+ */
+enum class HllemTwoClusterMethod {
+  /// The numerical eigensystem of the flux Jacobian at that point.
+  NumericEigensystem,
+  /// The separation of the two clusters with one product of the flux
+  /// Jacobian.
+  Separation,
+  /// The form without separation where it applies, the separation elsewhere.
+  SameSignSum
+};
+std::ostream& operator<<(std::ostream& os, HllemTwoClusterMethod method);
+
+/*!
  * \brief The HLLEM Riemann solver (Einfeldt-Munz-Roe-Sjogreen 1991; Dumbser &
  * Balsara 2016) for the GRMHD GLM-Valencia system.
  *
@@ -166,15 +202,16 @@ std::ostream& operator<<(std::ostream& os, HllemWaves waves);
  * inside the fan. A single cluster on a face is restored by the complementary
  * projection (Fedkiw, Merriman & Osher 1997), which needs only the eigenvectors
  * outside it -- inside a degenerate cluster the analytic ones can be singular.
- * Two or more clusters on a face use the numerical eigensystem of the flux
- * Jacobian there. No wave is dropped; the fan admissibility guard limits the
- * anti-diffusion where a half-fan average would be unphysical.
- * The HLL part is `Hll`'s flux, with its bounds: each side's own
- * fast-magnetosonic speed (lapse, shift and spatial metric included) for the
- * MHD variables, and the light speed for the divergence-cleaning subsystem.
- * HLLEM keeps HLL's intermediate state, the integral average of the fan, and
- * adds the anti-diffusion of the restored waves, whose eigensystem is built at
- * an averaged state with the face's spatial metric; their speeds are
+ * Two clusters on a face are restored as `TwoClusterMethod` says, three or
+ * more with the numerical eigensystem of the flux Jacobian there. No wave is
+ * dropped; the fan admissibility guard limits the anti-diffusion where a
+ * half-fan average would be unphysical. The HLL part is `Hll`'s flux, with its
+ * bounds: each side's own fast-magnetosonic speed (lapse, shift and spatial
+ * metric included) for the MHD variables, and the light speed for the
+ * divergence-cleaning subsystem. HLLEM keeps HLL's intermediate state, the
+ * integral average of the fan, and adds the anti-diffusion of the restored
+ * waves, whose eigensystem is built at an averaged state with the face's
+ * spatial metric; their speeds are
  * \f$\alpha \lambda_k - \beta_n\f$. Where the eigensystem is not finite
  * the flux is `Hll`'s.
  */
@@ -260,9 +297,20 @@ class Hllem final : public evolution::BoundaryCorrection {
         "find_real_eigensystem) instead of the analytic one. Where it cannot "
         "be computed, the analytic eigensystem is kept at that point."};
   };
-  using options = tmpl::list<WavesToRestore, DegeneracyTolerance,
-                             MagneticFieldMagnitudeForHydro,
-                             LightSpeedDensityCutoff, NumericEigensystem>;
+  struct TwoClusterMethod {
+    using type = HllemTwoClusterMethod;
+    static constexpr Options::String help = {
+        "How the waves are restored at a face point with two degenerate "
+        "clusters: NumericEigensystem (the numerical eigensystem at that "
+        "point), Separation (the clusters are separated with one product of "
+        "the flux Jacobian), or SameSignSum (no separation where both cluster "
+        "speeds have the same sign, the separation elsewhere). Three or more "
+        "clusters always use the numerical eigensystem."};
+  };
+  using options =
+      tmpl::list<WavesToRestore, DegeneracyTolerance,
+                 MagneticFieldMagnitudeForHydro, LightSpeedDensityCutoff,
+                 NumericEigensystem, TwoClusterMethod>;
   static constexpr Options::String help = {
       "Computes the HLLEM boundary correction term for the GRMHD system."};
 
@@ -276,6 +324,8 @@ class Hllem final : public evolution::BoundaryCorrection {
   Hllem(HllemWaves waves_to_restore, double degeneracy_tolerance,
         double magnetic_field_magnitude_for_hydro,
         double light_speed_density_cutoff, bool numeric_eigensystem = false,
+        HllemTwoClusterMethod two_cluster_method =
+            HllemTwoClusterMethod::NumericEigensystem,
         const Options::Context& context = {});
 
   /// \cond
@@ -471,6 +521,8 @@ class Hllem final : public evolution::BoundaryCorrection {
   double light_speed_density_cutoff_{
       std::numeric_limits<double>::signaling_NaN()};
   bool numeric_eigensystem_{false};
+  HllemTwoClusterMethod two_cluster_method_{
+      HllemTwoClusterMethod::NumericEigensystem};
 };
 bool operator!=(const Hllem& lhs, const Hllem& rhs);
 }  // namespace grmhd::ValenciaDivClean::BoundaryCorrections
@@ -489,4 +541,18 @@ template <>
 grmhd::ValenciaDivClean::BoundaryCorrections::HllemWaves Options::
     create_from_yaml<grmhd::ValenciaDivClean::BoundaryCorrections::HllemWaves>::
         create<void>(const Options::Option& options);
+template <>
+struct Options::create_from_yaml<
+    grmhd::ValenciaDivClean::BoundaryCorrections::HllemTwoClusterMethod> {
+  template <typename Metavariables>
+  static grmhd::ValenciaDivClean::BoundaryCorrections::HllemTwoClusterMethod
+  create(const Options::Option& options) {
+    return create<void>(options);
+  }
+};
+template <>
+grmhd::ValenciaDivClean::BoundaryCorrections::HllemTwoClusterMethod
+Options::create_from_yaml<
+    grmhd::ValenciaDivClean::BoundaryCorrections::HllemTwoClusterMethod>::
+    create<void>(const Options::Option& options);
 /// \endcond
