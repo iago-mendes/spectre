@@ -707,19 +707,18 @@ void test_single_wave_pairs(
   if (expect_degenerate_pairs) {
     // B_n = 0 is Anton et al.'s Type I degeneracy: alfven- = slow- = entropy =
     // slow+ = alfven+. The five fluid waves form ONE cluster, restored as a
-    // unit whenever the set holds any of them (by the complementary
-    // projection, which never uses the cluster's own, singular, analytic
-    // eigenvectors). So every set but `None` gives the same flux, bitwise,
-    // and it is not `None`'s.
+    // unit (by the complementary projection, which never uses the cluster's
+    // own, singular, analytic eigenvectors) only if the set restores all five.
+    // A set that leaves one of them out leaves the cluster on the HLL flux.
     double cluster_deviation = 0.0;
     for (size_t n = 0; n < 10; ++n) {
       CAPTURE(n);
       CHECK(std::isfinite(gsl::at(all, n)));
-      CHECK(gsl::at(contact, n) == gsl::at(all, n));
-      CHECK(gsl::at(slow, n) == gsl::at(all, n));
-      CHECK(gsl::at(alfven, n) == gsl::at(all, n));
-      CHECK(gsl::at(contact_slow, n) == gsl::at(all, n));
-      CHECK(gsl::at(contact_alfven, n) == gsl::at(all, n));
+      CHECK(gsl::at(contact, n) == gsl::at(none, n));
+      CHECK(gsl::at(slow, n) == gsl::at(none, n));
+      CHECK(gsl::at(alfven, n) == gsl::at(none, n));
+      CHECK(gsl::at(contact_slow, n) == gsl::at(none, n));
+      CHECK(gsl::at(contact_alfven, n) == gsl::at(none, n));
       cluster_deviation = std::max(
           cluster_deviation, std::abs(gsl::at(all, n) - gsl::at(none, n)));
     }
@@ -1540,8 +1539,7 @@ void test_no_cluster_matches_numerical_eigensystem(
 
 // One cluster on the face: the averaged normal field is zero, so the Alfven,
 // slow and entropy waves share one speed, and dU_{C_1} = dU_deg (paper
-// App. C, Eq. C20). Every wave set holds a wave of the cluster, so all five
-// waves are restored.
+// App. C, Eq. C20).
 void test_one_cluster_matches_numerical_eigensystem(
     const EquationsOfState::EquationOfState<true, 3>& equation_of_state,
     const double adiabatic_index) {
@@ -1549,20 +1547,18 @@ void test_one_cluster_matches_numerical_eigensystem(
                                     {{0.05, 0.4, 0.2}}, adiabatic_index, 1);
   const auto state_ext = make_state(4.0, 0.2, {{-0.1, -0.1, 0.25}},
                                     {{-0.05, 0.3, -0.2}}, adiabatic_index, 1);
-  for (const auto waves : {bc::HllemWaves::All, bc::HllemWaves::ContactSlow,
-                           bc::HllemWaves::Contact}) {
-    check_against_numerical_eigensystem(waves, {2, 3, 4, 5, 6}, state_int,
-                                        state_ext, equation_of_state,
-                                        adiabatic_index, 1.0e-12);
-  }
+  check_against_numerical_eigensystem(bc::HllemWaves::All, {2, 3, 4, 5, 6},
+                                      state_int, state_ext, equation_of_state,
+                                      adiabatic_index, 1.0e-12);
 }
 
 // Two clusters on the face: the averaged field and velocity are along the
 // normal, with the Alfven speed below the sound speed, so the slow and Alfven
 // waves coincide on each side of the entropy wave, at v_n -+ the Alfven speed.
 // With normal_velocity = 0 the cluster speeds have opposite signs (paper
-// App. C, Eqs. C21 and C22); with 0.5 both are positive (Eq. C23). Every wave
-// set holds a wave of each cluster, so all five waves are restored.
+// App. C, Eqs. C21 and C22); with 0.5 both are positive (Eq. C23). A wave set
+// without the Alfven or the slow waves leaves both clusters on the HLL flux
+// and restores only the entropy wave.
 void test_two_clusters_match_numerical_eigensystem(
     const EquationsOfState::EquationOfState<true, 3>& equation_of_state,
     const double adiabatic_index, const double normal_velocity) {
@@ -1573,11 +1569,14 @@ void test_two_clusters_match_numerical_eigensystem(
   const auto state_ext =
       make_state(4.0, 0.2, {{normal_velocity - 0.1, -0.1, 0.2}},
                  {{0.3, -0.1, 0.05}}, adiabatic_index, 1);
-  for (const auto waves : {bc::HllemWaves::All, bc::HllemWaves::ContactSlow,
-                           bc::HllemWaves::ContactAlfven}) {
-    check_against_numerical_eigensystem(waves, {2, 3, 4, 5, 6}, state_int,
-                                        state_ext, equation_of_state,
-                                        adiabatic_index, 1.0e-12);
+  check_against_numerical_eigensystem(bc::HllemWaves::All, {2, 3, 4, 5, 6},
+                                      state_int, state_ext, equation_of_state,
+                                      adiabatic_index, 1.0e-12);
+  for (const auto waves :
+       {bc::HllemWaves::ContactSlow, bc::HllemWaves::ContactAlfven}) {
+    check_against_numerical_eigensystem(waves, {4}, state_int, state_ext,
+                                        equation_of_state, adiabatic_index,
+                                        1.0e-12);
   }
 }
 
@@ -1643,6 +1642,28 @@ void test_two_clusters_next_to_zero_pressure(
                        with_zero_pressure_point(4.0, 0.2, v_ext, b_ext),
                        equation_of_state, normal, 2);
   CHECK_ITERABLE_APPROX(two_points, one_point);
+}
+
+// A cold state (p = 0) with the magnetic field along the normal: the slow
+// waves coincide with the entropy wave and each Alfven wave with a fast wave.
+// A cluster that holds a wave that is not restored stays on the HLL flux, and
+// two clusters are separated only if both are restored, so the flux Jacobian
+// (which needs a positive pressure) is not evaluated and the flux is HLL's.
+void test_cold_state_with_normal_field_is_hll(
+    const EquationsOfState::EquationOfState<true, 3>& equation_of_state,
+    const double adiabatic_index) {
+  const std::array<double, 3> normal{{1.0, 0.0, 0.0}};
+  const std::array<double, 3> v{{0.5, 0.0, 0.0}};
+  const std::array<double, 3> b{{1.0, 0.0, 0.0}};
+  const auto state_int = make_state(1.0, 0.0, v, b, adiabatic_index, 1);
+  const auto state_ext = make_state(2.0, 0.0, v, b, adiabatic_index, 1);
+  const auto hll = hllem_correction(
+      bc::Hllem{bc::HllemWaves::None, 1.0e-10, 1.0e-30, 1.0e-8}, state_int,
+      state_ext, equation_of_state, normal);
+  const auto hllem =
+      hllem_correction(bc::Hllem{bc::HllemWaves::All, 1.0e-10, 1.0e-30, 1.0e-8},
+                       state_int, state_ext, equation_of_state, normal);
+  CHECK_ITERABLE_APPROX(hllem, hll);
 }
 
 // The complementary projection restores only the fluid subspace. In flat
@@ -2157,6 +2178,7 @@ SPECTRE_TEST_CASE("Unit.GrMhd.ValenciaDivClean.BoundaryCorrections.Hllem",
     test_two_clusters_match_numerical_eigensystem(*pair_eos,
                                                   pair_adiabatic_index, 0.5);
     test_two_clusters_next_to_zero_pressure(*pair_eos, pair_adiabatic_index);
+    test_cold_state_with_normal_field_is_hll(*pair_eos, pair_adiabatic_index);
   }
 
   CHECK_FALSE(bc::Hllem{bc::HllemWaves::All, 1.0e-10, 1.0e-30, 1.0e-8} !=

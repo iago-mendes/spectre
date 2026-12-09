@@ -2727,6 +2727,14 @@ void flux_jacobian_mhd(
                         get(specific_enthalpy);
     get(pressure) = get(equation_of_state.pressure_from_density_and_energy(
         rest_mass_density, specific_internal_energy));
+    // Note: the EoS interface only provides kappa p / rho^2, so we need a
+    //       positive pressure to recover kappa.
+    if (UNLIKELY(min(get(pressure)) <= 0.0)) {
+      ERROR(
+          "flux_jacobian_mhd needs a positive pressure, but the minimum "
+          "pressure is "
+          << min(get(pressure)) << ".");
+    }
     kappa = kappa_times_p_over_rho_squared / get(pressure) *
             square(get(rest_mass_density));
   } else if constexpr (ThermodynamicDim == 3) {
@@ -2744,6 +2752,14 @@ void flux_jacobian_mhd(
                         get(specific_enthalpy);
     get(pressure) = get(equation_of_state.pressure_from_density_and_energy(
         rest_mass_density, specific_internal_energy, electron_fraction));
+    // Note: the EoS interface only provides kappa p / rho^2, so we need a
+    //       positive pressure to recover kappa.
+    if (UNLIKELY(min(get(pressure)) <= 0.0)) {
+      ERROR(
+          "flux_jacobian_mhd needs a positive pressure, but the minimum "
+          "pressure is "
+          << min(get(pressure)) << ".");
+    }
     kappa = kappa_times_p_over_rho_squared / get(pressure) *
             square(get(rest_mass_density));
   }

@@ -776,9 +776,20 @@ void Hllem::dg_boundary_terms(
     gsl::at(is_restored_wave, wave) = true;
   }
 
-  // The clusters of each face point. Two clusters need the flux Jacobian A
-  // (here at unit lapse and zero shift), which is computed at those points
-  // only; jacobian_index[pt] is the position of point pt among them.
+  // A cluster is restored if all its waves are restored. A cluster that holds
+  // a wave that is not restored (e.g. an Alfven wave degenerate with a fast
+  // wave) stays on the HLL flux.
+  const auto is_restored_cluster = [&is_restored_wave](const Cluster& c) {
+    bool restored = true;
+    for (size_t k = c.begin; k < c.end; ++k) {
+      restored = restored and gsl::at(is_restored_wave, k);
+    }
+    return restored;
+  };
+
+  // The clusters of each face point. Two restored clusters need the flux
+  // Jacobian A (here at unit lapse and zero shift), which is computed at those
+  // points only; jacobian_index[pt] is the position of point pt among them.
   std::vector<Clusters> clusters_at(num_points);
   std::vector<size_t> two_cluster_points{};
   std::vector<size_t> jacobian_index(num_points, 0);
@@ -791,7 +802,9 @@ void Hllem::dg_boundary_terms(
       gsl::at(lambda, k) = phys_speeds.get(k)[pt];
     }
     clusters_at[pt] = find_clusters(lambda, degeneracy_tolerance_);
-    if (clusters_at[pt].size == 2) {
+    if (clusters_at[pt].size == 2 and
+        is_restored_cluster(clusters_at[pt].clusters[0]) and
+        is_restored_cluster(clusters_at[pt].clusters[1])) {
       jacobian_index[pt] = two_cluster_points.size();
       two_cluster_points.push_back(pt);
     }
@@ -847,15 +860,6 @@ void Hllem::dg_boundary_terms(
         gsl::at(is_in_cluster, k) = true;
       }
     }
-    // A cluster is restored if it holds a restored wave.
-    const auto is_restored_cluster = [&is_restored_wave](const Cluster& c) {
-      bool restored = false;
-      for (size_t k = c.begin; k < c.end; ++k) {
-        restored = restored or gsl::at(is_restored_wave, k);
-      }
-      return restored;
-    };
-
     // The sum of delta(lambda) dU over the restored waves and clusters
     std::array<double, 9> restored_jump{};
     // The non-degenerate waves, and the jump of the clusters together:
@@ -887,7 +891,9 @@ void Hllem::dg_boundary_terms(
               delta(c1.speed) * gsl::at(delta_u_deg, n);
         }
       }
-    } else if (degenerate.size == 2) {
+    } else if (degenerate.size == 2 and
+               is_restored_cluster(degenerate.clusters[0]) and
+               is_restored_cluster(degenerate.clusters[1])) {
       const Cluster& c1 = degenerate.clusters[0];
       const Cluster& c2 = degenerate.clusters[1];
       // A dU_deg, with the lapse and shift: the flux Jacobian is
@@ -904,7 +910,7 @@ void Hllem::dg_boundary_terms(
             get(shift_dot_normal)[pt] * gsl::at(delta_u_deg, m);
       }
       const bool same_sign = (c1.speed < 0.0) == (c2.speed < 0.0);
-      if (same_sign and is_restored_cluster(c1) and is_restored_cluster(c2)) {
+      if (same_sign) {
         // Both weights are on the same side of the fan (Eq. C23):
         // sum_C delta(lambda_C) dU_C = dU_deg - A dU_deg / lambda_{L,R}
         const double lambda_lr = c1.speed < 0.0 ? lambda_l : lambda_r;
@@ -917,8 +923,8 @@ void Hllem::dg_boundary_terms(
         // dU_{C_1} = (A dU_deg - lambda_{C_2} dU_deg) /
         //            (lambda_{C_1} - lambda_{C_2}),
         // dU_{C_2} = dU_deg - dU_{C_1}
-        const double delta_c1 = is_restored_cluster(c1) ? delta(c1.speed) : 0.0;
-        const double delta_c2 = is_restored_cluster(c2) ? delta(c2.speed) : 0.0;
+        const double delta_c1 = delta(c1.speed);
+        const double delta_c2 = delta(c2.speed);
         for (size_t n = 0; n < 9; ++n) {
           const double delta_u_c1 =
               (gsl::at(a_delta_u_deg, n) - c2.speed * gsl::at(delta_u_deg, n)) /
@@ -929,8 +935,10 @@ void Hllem::dg_boundary_terms(
         }
       }
     }
-    // More than two clusters do not occur among the restored waves (paper
-    // App. C); at such a point the clusters would stay on the HLL flux.
+    // Two clusters of which one is not restored cannot be separated here
+    // (dU_deg holds the jump of both), so both stay on the HLL flux. More than
+    // two clusters do not occur among the restored waves (paper App. C); they
+    // would stay on the HLL flux as well.
 
     for (size_t n = 0; n < 9; ++n) {
       gsl::at(antidiff, n)[pt] = coeff[pt] * gsl::at(restored_jump, n);
