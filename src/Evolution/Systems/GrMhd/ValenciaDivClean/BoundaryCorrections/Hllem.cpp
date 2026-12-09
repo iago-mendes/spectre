@@ -231,6 +231,19 @@ double fan_guard_theta(const std::array<double, 8>& u_hll,
   return lower;
 }
 
+// The given grid points of a tensor, as a tensor of those points.
+template <typename TensorType>
+TensorType points_of(const TensorType& tensor,
+                     const std::vector<size_t>& points) {
+  TensorType result{points.size()};
+  for (size_t c = 0; c < tensor.size(); ++c) {
+    for (size_t i = 0; i < points.size(); ++i) {
+      result[c][i] = tensor[c][points[i]];
+    }
+  }
+  return result;
+}
+
 // One grid point of a tensor, as a tensor of one point.
 template <typename TensorType>
 TensorType point_of(const TensorType& tensor, const size_t point) {
@@ -937,9 +950,48 @@ void Hllem::dg_boundary_terms(
   tnsr::i<DataVector, 9> point_speeds{size_t{1}};
   tnsr::ij<DataVector, 9> point_modes{size_t{1}};
   tnsr::IJ<DataVector, 9> point_projectors{size_t{1}};
-  // The flux Jacobian on the face (unit lapse, zero shift), computed the
-  // first time a point needs it.
-  std::optional<tnsr::iJ<DataVector, 9>> flux_jacobian{};
+  // The flux Jacobian (unit lapse, zero shift), computed only at the points
+  // that separate two clusters. jacobian_index[pt] is the position of point
+  // pt among them.
+  std::vector<size_t> jacobian_points{};
+  std::vector<size_t> jacobian_index(num_points, 0);
+  if (two_cluster_method_ != HllemTwoClusterMethod::NumericEigensystem and
+      not numeric_eigensystem_) {
+    for (size_t pt = 0; pt < num_points; ++pt) {
+      if (coeff[pt] == 0.0) {
+        continue;
+      }
+      size_t multi_wave_clusters = 0;
+      bool in_cluster = false;
+      for (size_t k = 1; k < 9; ++k) {
+        if (std::abs(phys_speeds.get(k)[pt] - phys_speeds.get(k - 1)[pt]) <
+            degeneracy_tolerance_) {
+          if (not in_cluster) {
+            ++multi_wave_clusters;
+          }
+          in_cluster = true;
+        } else {
+          in_cluster = false;
+        }
+      }
+      if (multi_wave_clusters == 2) {
+        jacobian_index[pt] = jacobian_points.size();
+        jacobian_points.push_back(pt);
+      }
+    }
+  }
+  tnsr::iJ<DataVector, 9> flux_jacobian{jacobian_points.size()};
+  if (not jacobian_points.empty()) {
+    flux_jacobian_mhd(
+        make_not_null(&flux_jacobian), points_of(v_avg, jacobian_points),
+        points_of(b_avg, jacobian_points), points_of(rho_avg, jacobian_points),
+        points_of(eps_avg, jacobian_points), points_of(ye_avg, jacobian_points),
+        points_of(w_avg, jacobian_points),
+        points_of(enthalpy_avg, jacobian_points),
+        points_of(spatial_metric_avg, jacobian_points),
+        points_of(inv_spatial_metric_avg, jacobian_points),
+        points_of(unit_normal, jacobian_points), equation_of_state);
+  }
   for (size_t pt = 0; pt < num_points; ++pt) {
     if (coeff[pt] == 0.0) {
       continue;
@@ -1022,13 +1074,6 @@ void Hllem::dg_boundary_terms(
     std::array<std::array<double, 9>, 9> du_separated{};
     bool same_sign_sum_done = false;
     if (separate_two_clusters) {
-      if (not flux_jacobian.has_value()) {
-        flux_jacobian.emplace(num_points);
-        flux_jacobian_mhd(make_not_null(&flux_jacobian.value()), v_avg, b_avg,
-                          rho_avg, eps_avg, ye_avg, w_avg, enthalpy_avg,
-                          spatial_metric_avg, inv_spatial_metric_avg,
-                          unit_normal, equation_of_state);
-      }
       // the two clusters: [start_1, end_1) and [start_2, end_2)
       std::array<size_t, 2> starts{};
       std::array<size_t, 2> ends{};
@@ -1074,7 +1119,8 @@ void Hllem::dg_boundary_terms(
       for (size_t m = 0; m < 9; ++m) {
         double sum = 0.0;
         for (size_t n = 0; n < 9; ++n) {
-          sum += flux_jacobian.value().get(m, n)[pt] * gsl::at(du_deg, n);
+          sum +=
+              flux_jacobian.get(m, n)[jacobian_index[pt]] * gsl::at(du_deg, n);
         }
         gsl::at(a_du_deg, m) = get(lapse_avg)[pt] * sum -
                                get(shift_dot_normal)[pt] * gsl::at(du_deg, m);
