@@ -1317,8 +1317,8 @@ std::array<double, 10> hllem_correction(
     const bc::Hllem& solver, const InterfaceState& state_int,
     const InterfaceState& state_ext,
     const EquationsOfState::EquationOfState<true, 3>& equation_of_state,
-    const std::array<double, 3>& normal_direction) {
-  const size_t num_points = 1;
+    const std::array<double, 3>& normal_direction,
+    const size_t num_points = 1) {
   const Scalar<DataVector> lapse{num_points, 1.0};
   const tnsr::I<DataVector, 3> shift{num_points, 0.0};
   auto normal_covector_int = tnsr::i<DataVector, 3>{num_points, 0.0};
@@ -1372,61 +1372,198 @@ std::array<double, 10> hllem_correction(
   return flatten_correction(c_d, c_ye, c_tau, c_phi, c_s, c_b);
 }
 
-// NumericEigensystem uses the numerical eigensystem of the same flux Jacobian
-// at the same averaged state. On a generic, well-conditioned interface the
-// eigenvalues are simple and its projectors r_k l_k / (l_k.r_k) are the
-// analytic ones, so the correction must agree with the analytic one to
-// round-off, for every restored set, with and without the projection.
-void test_numeric_eigensystem_matches_analytic(
+// The HLLEM correction minus the HLL one, built here from the numerical
+// eigensystem of the flux Jacobian at the averaged state
+// (`numerical_characteristics`), which has a valid basis inside a degenerate
+// cluster:
+//   -K sum_{k restored} delta(lambda_k) r_k (l_k.dU) / (l_k.r_k).
+// For one face point on a flat background with the normal along x and an ideal
+// fluid. The slots are those of `flatten_correction`.
+std::array<double, 10> reference_anti_diffusion(
+    const std::vector<size_t>& restored_waves, const InterfaceState& state_int,
+    const InterfaceState& state_ext,
+    const EquationsOfState::EquationOfState<true, 3>& equation_of_state,
+    const double adiabatic_index) {
+  const Scalar<DataVector> lapse{size_t{1}, 1.0};
+  const tnsr::I<DataVector, 3> shift{size_t{1}, 0.0};
+  tnsr::i<DataVector, 3> normal{size_t{1}, 0.0};
+  tnsr::I<DataVector, 3> normal_vector{size_t{1}, 0.0};
+  get<0>(normal) = 1.0;
+  get<0>(normal_vector) = 1.0;
+  tnsr::i<DataVector, 3> minus_normal{size_t{1}, 0.0};
+  tnsr::I<DataVector, 3> minus_normal_vector{size_t{1}, 0.0};
+  get<0>(minus_normal) = -1.0;
+  get<0>(minus_normal_vector) = -1.0;
+  const bc::Hllem solver{bc::HllemWaves::All, 1.0e-10, 1.0e-30, 1.0e-8};
+  const auto interior =
+      package_interface_state(solver, state_int, normal, normal_vector, lapse,
+                              shift, equation_of_state);
+  const auto exterior = package_interface_state(solver, state_ext, minus_normal,
+                                                minus_normal_vector, lapse,
+                                                shift, equation_of_state);
+  // the bounds of the fan and the coefficient K
+  const double lambda_r = std::max(
+      {0.0, get(interior.fast_outgoing)[0], -get(exterior.fast_ingoing)[0]});
+  const double lambda_l = std::min(
+      {0.0, get(interior.fast_ingoing)[0], -get(exterior.fast_outgoing)[0]});
+  const double coefficient = lambda_r * lambda_l / (lambda_r - lambda_l);
+  // the averaged state: rho, p, v and B are averaged, eps follows from the
+  // equation of state
+  const Scalar<DataVector> rho{0.5 * (get(state_int.rest_mass_density) +
+                                      get(state_ext.rest_mass_density))};
+  const Scalar<DataVector> pressure{
+      0.5 * (get(state_int.pressure) + get(state_ext.pressure))};
+  const Scalar<DataVector> eps{get(pressure) /
+                               ((adiabatic_index - 1.0) * get(rho))};
+  const Scalar<DataVector> electron_fraction{size_t{1}, 0.5};
+  tnsr::I<DataVector, 3> velocity{size_t{1}};
+  tnsr::I<DataVector, 3> magnetic_field{size_t{1}};
+  DataVector velocity_squared{size_t{1}, 0.0};
+  for (size_t i = 0; i < 3; ++i) {
+    velocity.get(i) = 0.5 * (state_int.spatial_velocity.get(i) +
+                             state_ext.spatial_velocity.get(i));
+    magnetic_field.get(i) = 0.5 * (state_int.magnetic_field.get(i) +
+                                   state_ext.magnetic_field.get(i));
+    velocity_squared += square(velocity.get(i));
+  }
+  const Scalar<DataVector> lorentz_factor{1.0 / sqrt(1.0 - velocity_squared)};
+  const Scalar<DataVector> enthalpy{1.0 + get(eps) + get(pressure) / get(rho)};
+  const auto spatial_metric = flat_spatial_metric(1);
+  tnsr::II<DataVector, 3> inv_spatial_metric{size_t{1}, 0.0};
+  for (size_t d = 0; d < 3; ++d) {
+    inv_spatial_metric.get(d, d) = 1.0;
+  }
+  tnsr::i<DataVector, 9> speeds{size_t{1}};
+  tnsr::ij<DataVector, 9> right{size_t{1}};
+  tnsr::IJ<DataVector, 9> left{size_t{1}};
+  grmhd::ValenciaDivClean::numerical_characteristics(
+      make_not_null(&speeds), make_not_null(&right), make_not_null(&left),
+      velocity, magnetic_field, rho, eps, electron_fraction, lorentz_factor,
+      enthalpy, spatial_metric, inv_spatial_metric, normal, equation_of_state);
+  // the jump in the eigenvector order [S_i, B^i, D, tau, phi]
+  std::array<double, 9> delta_u{};
+  for (size_t i = 0; i < 3; ++i) {
+    gsl::at(delta_u, i) =
+        state_ext.tilde_s.get(i)[0] - state_int.tilde_s.get(i)[0];
+    gsl::at(delta_u, 3 + i) =
+        state_ext.tilde_b.get(i)[0] - state_int.tilde_b.get(i)[0];
+  }
+  delta_u[6] = get(state_ext.tilde_d)[0] - get(state_int.tilde_d)[0];
+  delta_u[7] = get(state_ext.tilde_tau)[0] - get(state_int.tilde_tau)[0];
+  delta_u[8] = get(state_ext.tilde_phi)[0] - get(state_int.tilde_phi)[0];
+  std::array<double, 9> restored_jump{};
+  for (const size_t k : restored_waves) {
+    const double lambda = speeds.get(k)[0];
+    const double delta =
+        lambda < 0.0 ? 1.0 - lambda / lambda_l : 1.0 - lambda / lambda_r;
+    double l_dot_du = 0.0;
+    double l_dot_r = 0.0;
+    for (size_t n = 0; n < 9; ++n) {
+      l_dot_du += left.get(k, n)[0] * gsl::at(delta_u, n);
+      l_dot_r += left.get(k, n)[0] * right.get(k, n)[0];
+    }
+    for (size_t n = 0; n < 9; ++n) {
+      gsl::at(restored_jump, n) +=
+          delta * right.get(k, n)[0] * l_dot_du / l_dot_r;
+    }
+  }
+  std::array<double, 10> result{};
+  result[0] = -coefficient * restored_jump[6];
+  result[2] = -coefficient * restored_jump[7];
+  result[3] = -coefficient * restored_jump[8];
+  for (size_t i = 0; i < 3; ++i) {
+    gsl::at(result, 4 + i) = -coefficient * gsl::at(restored_jump, i);
+    gsl::at(result, 7 + i) = -coefficient * gsl::at(restored_jump, 3 + i);
+  }
+  return result;
+}
+
+// Checks the HLLEM correction of `waves` against `reference_anti_diffusion`
+// with the given restored waves.
+void check_against_numerical_eigensystem(
+    const bc::HllemWaves waves, const std::vector<size_t>& restored_waves,
     const InterfaceState& state_int, const InterfaceState& state_ext,
     const EquationsOfState::EquationOfState<true, 3>& equation_of_state,
-    const std::array<double, 3>& normal_direction) {
+    const double adiabatic_index, const double tolerance) {
+  CAPTURE(waves);
+  const std::array<double, 3> normal{{1.0, 0.0, 0.0}};
   const auto none = hllem_correction(
       bc::Hllem{bc::HllemWaves::None, 1.0e-10, 1.0e-30, 1.0e-8}, state_int,
-      state_ext, equation_of_state, normal_direction);
+      state_ext, equation_of_state, normal);
+  const auto hllem =
+      hllem_correction(bc::Hllem{waves, 1.0e-10, 1.0e-30, 1.0e-8}, state_int,
+                       state_ext, equation_of_state, normal);
+  const auto reference = reference_anti_diffusion(
+      restored_waves, state_int, state_ext, equation_of_state, adiabatic_index);
   double scale = 0.0;
+  double restored = 0.0;
+  double difference = 0.0;
   for (size_t n = 0; n < 10; ++n) {
+    CHECK(std::isfinite(gsl::at(hllem, n)));
     scale = std::max(scale, std::abs(gsl::at(none, n)));
+    restored =
+        std::max(restored, std::abs(gsl::at(hllem, n) - gsl::at(none, n)));
+    difference = std::max(
+        difference,
+        std::abs(gsl::at(hllem, n) - gsl::at(none, n) - gsl::at(reference, n)));
   }
-  for (const auto waves :
-       {bc::HllemWaves::All, bc::HllemWaves::ContactSlow,
-        bc::HllemWaves::ContactAlfven, bc::HllemWaves::Contact}) {
-    {
-      CAPTURE(waves);
-      const auto analytic = hllem_correction(
-          bc::Hllem{waves, 1.0e-10, 1.0e-30, 1.0e-8, false}, state_int,
-          state_ext, equation_of_state, normal_direction);
-      const auto numeric = hllem_correction(
-          bc::Hllem{waves, 1.0e-10, 1.0e-30, 1.0e-8, true}, state_int,
-          state_ext, equation_of_state, normal_direction);
-      double restored = 0.0;
-      double difference = 0.0;
-      for (size_t n = 0; n < 10; ++n) {
-        CHECK(std::isfinite(gsl::at(numeric, n)));
-        restored = std::max(restored,
-                            std::abs(gsl::at(analytic, n) - gsl::at(none, n)));
-        difference = std::max(
-            difference, std::abs(gsl::at(numeric, n) - gsl::at(analytic, n)));
-      }
-      CAPTURE(scale);
-      CAPTURE(restored);
-      CAPTURE(difference);
-      // the interface restores something, so the agreement discriminates
-      CHECK(restored > 1.0e-3 * scale);
-      CHECK(difference < 1.0e-9 * scale);
-    }
+  CAPTURE(scale);
+  CAPTURE(restored);
+  CAPTURE(difference);
+  // the interface restores something, so the agreement discriminates
+  CHECK(restored > 1.0e-3 * scale);
+  CHECK(difference < tolerance * scale);
+}
+
+// On a generic interface the eigenvalues are simple and every restored wave
+// uses its own analytic eigenvectors.
+void test_no_cluster_matches_numerical_eigensystem(
+    const EquationsOfState::EquationOfState<true, 3>& equation_of_state,
+    const double adiabatic_index) {
+  const auto state_int = make_state(1.0, 1.0, {{0.2, -0.3, 0.1}},
+                                    {{0.5, 0.3, 0.2}}, adiabatic_index, 1);
+  const auto state_ext = make_state(4.0, 0.2, {{-0.1, 0.25, -0.4}},
+                                    {{0.3, -0.2, 0.4}}, adiabatic_index, 1);
+  check_against_numerical_eigensystem(bc::HllemWaves::All, {2, 3, 4, 5, 6},
+                                      state_int, state_ext, equation_of_state,
+                                      adiabatic_index, 1.0e-9);
+  check_against_numerical_eigensystem(bc::HllemWaves::ContactSlow, {3, 4, 5},
+                                      state_int, state_ext, equation_of_state,
+                                      adiabatic_index, 1.0e-9);
+  check_against_numerical_eigensystem(bc::HllemWaves::ContactAlfven, {2, 4, 6},
+                                      state_int, state_ext, equation_of_state,
+                                      adiabatic_index, 1.0e-9);
+  check_against_numerical_eigensystem(bc::HllemWaves::Contact, {4}, state_int,
+                                      state_ext, equation_of_state,
+                                      adiabatic_index, 1.0e-9);
+}
+
+// One cluster on the face: the averaged normal field is zero, so the Alfven,
+// slow and entropy waves share one speed, and dU_{C_1} = dU_deg (paper
+// App. C, Eq. C20). Every wave set holds a wave of the cluster, so all five
+// waves are restored.
+void test_one_cluster_matches_numerical_eigensystem(
+    const EquationsOfState::EquationOfState<true, 3>& equation_of_state,
+    const double adiabatic_index) {
+  const auto state_int = make_state(1.0, 1.0, {{0.1, 0.2, -0.3}},
+                                    {{0.05, 0.4, 0.2}}, adiabatic_index, 1);
+  const auto state_ext = make_state(4.0, 0.2, {{-0.1, -0.1, 0.25}},
+                                    {{-0.05, 0.3, -0.2}}, adiabatic_index, 1);
+  for (const auto waves : {bc::HllemWaves::All, bc::HllemWaves::ContactSlow,
+                           bc::HllemWaves::Contact}) {
+    check_against_numerical_eigensystem(waves, {2, 3, 4, 5, 6}, state_int,
+                                        state_ext, equation_of_state,
+                                        adiabatic_index, 1.0e-12);
   }
 }
 
-// Two degenerate clusters on a face. The averaged field is along the normal
-// and the averaged velocity too, with the Alfven speed below the sound speed,
-// so the slow and Alfven waves coincide on each side of the entropy wave:
-// two clusters, at v_n -+ the Alfven speed. `Separation` separates their jumps
-// with one product of the flux Jacobian, and `SameSignSum` takes their
-// weighted sum without the separation where both speeds have the same sign.
-// Both must give the correction of the numerical eigensystem at that point,
-// which has a valid basis for each cluster.
-void test_two_cluster_methods_match_numeric_eigensystem(
+// Two clusters on the face: the averaged field and velocity are along the
+// normal, with the Alfven speed below the sound speed, so the slow and Alfven
+// waves coincide on each side of the entropy wave, at v_n -+ the Alfven speed.
+// With normal_velocity = 0 the cluster speeds have opposite signs (paper
+// App. C, Eqs. C21 and C22); with 0.5 both are positive (Eq. C23). Every wave
+// set holds a wave of each cluster, so all five waves are restored.
+void test_two_clusters_match_numerical_eigensystem(
     const EquationsOfState::EquationOfState<true, 3>& equation_of_state,
     const double adiabatic_index, const double normal_velocity) {
   CAPTURE(normal_velocity);
@@ -1436,45 +1573,76 @@ void test_two_cluster_methods_match_numeric_eigensystem(
   const auto state_ext =
       make_state(4.0, 0.2, {{normal_velocity - 0.1, -0.1, 0.2}},
                  {{0.3, -0.1, 0.05}}, adiabatic_index, 1);
-  const std::array<double, 3> normal{{1.0, 0.0, 0.0}};
-  const auto none = hllem_correction(
-      bc::Hllem{bc::HllemWaves::None, 1.0e-10, 1.0e-30, 1.0e-8}, state_int,
-      state_ext, equation_of_state, normal);
-  double scale = 0.0;
-  for (size_t n = 0; n < 10; ++n) {
-    scale = std::max(scale, std::abs(gsl::at(none, n)));
-  }
   for (const auto waves : {bc::HllemWaves::All, bc::HllemWaves::ContactSlow,
                            bc::HllemWaves::ContactAlfven}) {
-    CAPTURE(waves);
-    const auto numeric = hllem_correction(
-        bc::Hllem{waves, 1.0e-10, 1.0e-30, 1.0e-8, false,
-                  bc::HllemTwoClusterMethod::NumericEigensystem},
-        state_int, state_ext, equation_of_state, normal);
-    double restored = 0.0;
-    for (size_t n = 0; n < 10; ++n) {
-      restored =
-          std::max(restored, std::abs(gsl::at(numeric, n) - gsl::at(none, n)));
-    }
-    CAPTURE(scale);
-    CAPTURE(restored);
-    CHECK(restored > 1.0e-3 * scale);
-    for (const auto method : {bc::HllemTwoClusterMethod::Separation,
-                              bc::HllemTwoClusterMethod::SameSignSum}) {
-      CAPTURE(method);
-      const auto separated = hllem_correction(
-          bc::Hllem{waves, 1.0e-10, 1.0e-30, 1.0e-8, false, method}, state_int,
-          state_ext, equation_of_state, normal);
-      double difference = 0.0;
-      for (size_t n = 0; n < 10; ++n) {
-        CHECK(std::isfinite(gsl::at(separated, n)));
-        difference = std::max(
-            difference, std::abs(gsl::at(separated, n) - gsl::at(numeric, n)));
-      }
-      CAPTURE(difference);
-      CHECK(difference < 1.0e-12 * scale);
-    }
+    check_against_numerical_eigensystem(waves, {2, 3, 4, 5, 6}, state_int,
+                                        state_ext, equation_of_state,
+                                        adiabatic_index, 1.0e-12);
   }
+}
+
+// The flux Jacobian is evaluated only at the face points with two clusters.
+// At a point at rest with zero pressure (an atmosphere point) the equation of
+// state's kappa is 0/0, and the Jacobian must not be evaluated there: such a
+// point next to a two-cluster point on the same face leaves that point's
+// correction unchanged and raises no floating-point exception.
+void test_two_clusters_next_to_zero_pressure(
+    const EquationsOfState::EquationOfState<true, 3>& equation_of_state,
+    const double adiabatic_index) {
+  const std::array<double, 3> normal{{1.0, 0.0, 0.0}};
+  const bc::Hllem solver{bc::HllemWaves::All, 1.0e-10, 1.0e-30, 1.0e-8};
+  const auto with_zero_pressure_point = [&adiabatic_index](
+                                            const double density,
+                                            const double pressure,
+                                            const std::array<double, 3>& v,
+                                            const std::array<double, 3>& b) {
+    auto state = make_state(density, pressure, v, b, adiabatic_index, 2);
+    const auto atmosphere = make_state(1.0e-15, 0.0, {{0.0, 0.0, 0.0}},
+                                       {{0.0, 0.01, 0.0}}, adiabatic_index, 1);
+    const auto set_second_point = [](const auto tensor,
+                                     const auto& atmosphere_tensor) {
+      for (size_t c = 0; c < tensor->size(); ++c) {
+        (*tensor)[c][1] = atmosphere_tensor[c][0];
+      }
+    };
+    set_second_point(&state.rest_mass_density, atmosphere.rest_mass_density);
+    set_second_point(&state.electron_fraction, atmosphere.electron_fraction);
+    set_second_point(&state.specific_internal_energy,
+                     atmosphere.specific_internal_energy);
+    set_second_point(&state.pressure, atmosphere.pressure);
+    set_second_point(&state.temperature, atmosphere.temperature);
+    set_second_point(&state.lorentz_factor, atmosphere.lorentz_factor);
+    set_second_point(&state.spatial_velocity, atmosphere.spatial_velocity);
+    set_second_point(&state.spatial_velocity_one_form,
+                     atmosphere.spatial_velocity_one_form);
+    set_second_point(&state.magnetic_field, atmosphere.magnetic_field);
+    set_second_point(&state.tilde_d, atmosphere.tilde_d);
+    set_second_point(&state.tilde_ye, atmosphere.tilde_ye);
+    set_second_point(&state.tilde_tau, atmosphere.tilde_tau);
+    set_second_point(&state.tilde_s, atmosphere.tilde_s);
+    set_second_point(&state.tilde_b, atmosphere.tilde_b);
+    set_second_point(&state.tilde_phi, atmosphere.tilde_phi);
+    set_second_point(&state.flux_tilde_d, atmosphere.flux_tilde_d);
+    set_second_point(&state.flux_tilde_ye, atmosphere.flux_tilde_ye);
+    set_second_point(&state.flux_tilde_tau, atmosphere.flux_tilde_tau);
+    set_second_point(&state.flux_tilde_s, atmosphere.flux_tilde_s);
+    set_second_point(&state.flux_tilde_b, atmosphere.flux_tilde_b);
+    set_second_point(&state.flux_tilde_phi, atmosphere.flux_tilde_phi);
+    return state;
+  };
+  const std::array<double, 3> v_int{{0.1, 0.1, -0.2}};
+  const std::array<double, 3> b_int{{0.3, 0.1, -0.05}};
+  const std::array<double, 3> v_ext{{-0.1, -0.1, 0.2}};
+  const std::array<double, 3> b_ext{{0.3, -0.1, 0.05}};
+  const auto one_point = hllem_correction(
+      solver, make_state(1.0, 1.0, v_int, b_int, adiabatic_index, 1),
+      make_state(4.0, 0.2, v_ext, b_ext, adiabatic_index, 1), equation_of_state,
+      normal);
+  const auto two_points =
+      hllem_correction(solver, with_zero_pressure_point(1.0, 1.0, v_int, b_int),
+                       with_zero_pressure_point(4.0, 0.2, v_ext, b_ext),
+                       equation_of_state, normal, 2);
+  CHECK_ITERABLE_APPROX(two_points, one_point);
 }
 
 // The complementary projection restores only the fluid subspace. In flat
@@ -1482,9 +1650,8 @@ void test_two_cluster_methods_match_numeric_eigensystem(
 // (the GLM waves), so every fluid right eigenvector has zero B_n and phi
 // components, and the projected anti-diffusion must leave B_n and phi on the
 // HLL flux. B_n = +-0.05 on the two sides makes the averaged B_n exactly 0
-// (all five fluid waves degenerate, so every restored wave is dropped and the
-// block is applied) while dU has a GLM part, which the projection must remove
-// together with the fast waves.
+// (all five fluid waves form one cluster) while dU has a GLM part, which the
+// projection must remove together with the fast waves.
 void test_complementary_projection_keeps_glm_on_hll(
     const EquationsOfState::EquationOfState<true, 3>& equation_of_state,
     const double adiabatic_index) {
@@ -1898,9 +2065,7 @@ SPECTRE_TEST_CASE("Unit.GrMhd.ValenciaDivClean.BoundaryCorrections.Hllem",
           "  WavesToRestore: ContactSlow\n"
           "  DegeneracyTolerance: 1.0e-4\n"
           "  MagneticFieldMagnitudeForHydro: 1.0e-30\n"
-          "  LightSpeedDensityCutoff: 1.0e-8\n"
-          "  NumericEigensystem: false\n"
-          "  TwoClusterMethod: NumericEigensystem\n");
+          "  LightSpeedDensityCutoff: 1.0e-8\n");
   TestHelpers::evolution::dg::test_boundary_correction_conservation<system>(
       make_not_null(&gen), dynamic_cast<const bc::Hllem&>(*hllem),
       Mesh<2>{5, Spectral::Basis::Legendre, Spectral::Quadrature::Gauss},
@@ -1915,9 +2080,7 @@ SPECTRE_TEST_CASE("Unit.GrMhd.ValenciaDivClean.BoundaryCorrections.Hllem",
           "  WavesToRestore: None\n"
           "  DegeneracyTolerance: 1.0e-4\n"
           "  MagneticFieldMagnitudeForHydro: 1.0e-30\n"
-          "  LightSpeedDensityCutoff: 1.0e-8\n"
-          "  NumericEigensystem: false\n"
-          "  TwoClusterMethod: NumericEigensystem\n");
+          "  LightSpeedDensityCutoff: 1.0e-8\n");
   CHECK_FALSE(dynamic_cast<const bc::Hllem&>(*hllem_none) !=
               bc::Hllem{bc::HllemWaves::None, 1.0e-4, 1.0e-30, 1.0e-8});
   CHECK(bc::Hllem{bc::HllemWaves::None, 1.0e-10, 1.0e-30, 1.0e-8} !=
@@ -1932,9 +2095,7 @@ SPECTRE_TEST_CASE("Unit.GrMhd.ValenciaDivClean.BoundaryCorrections.Hllem",
           "  WavesToRestore: Slow\n"
           "  DegeneracyTolerance: 1.0e-4\n"
           "  MagneticFieldMagnitudeForHydro: 1.0e-30\n"
-          "  LightSpeedDensityCutoff: 1.0e-8\n"
-          "  NumericEigensystem: false\n"
-          "  TwoClusterMethod: NumericEigensystem\n");
+          "  LightSpeedDensityCutoff: 1.0e-8\n");
   CHECK_FALSE(dynamic_cast<const bc::Hllem&>(*hllem_slow) !=
               bc::Hllem{bc::HllemWaves::Slow, 1.0e-4, 1.0e-30, 1.0e-8});
   const auto hllem_alfven =
@@ -1944,9 +2105,7 @@ SPECTRE_TEST_CASE("Unit.GrMhd.ValenciaDivClean.BoundaryCorrections.Hllem",
           "  WavesToRestore: Alfven\n"
           "  DegeneracyTolerance: 1.0e-4\n"
           "  MagneticFieldMagnitudeForHydro: 1.0e-30\n"
-          "  LightSpeedDensityCutoff: 1.0e-8\n"
-          "  NumericEigensystem: false\n"
-          "  TwoClusterMethod: NumericEigensystem\n");
+          "  LightSpeedDensityCutoff: 1.0e-8\n");
   CHECK_FALSE(dynamic_cast<const bc::Hllem&>(*hllem_alfven) !=
               bc::Hllem{bc::HllemWaves::Alfven, 1.0e-4, 1.0e-30, 1.0e-8});
   for (const auto other :
@@ -1986,50 +2145,20 @@ SPECTRE_TEST_CASE("Unit.GrMhd.ValenciaDivClean.BoundaryCorrections.Hllem",
         make_state(4.0, 0.2, {{0.0, -0.1, 0.25}}, {{0.0, 0.3, -0.2}},
                    pair_adiabatic_index, 1),
         *pair_eos, {{1.0, 0.0, 0.0}}, "purely tangential field, B_n = 0", true);
-    test_numeric_eigensystem_matches_analytic(
-        make_state(1.0, 1.0, {{0.2, -0.3, 0.1}}, {{0.5, 0.3, 0.2}},
-                   pair_adiabatic_index, 1),
-        make_state(4.0, 0.2, {{-0.1, 0.25, -0.4}}, {{0.3, -0.2, 0.4}},
-                   pair_adiabatic_index, 1),
-        *pair_eos, {{1.0, 0.0, 0.0}});
+    test_no_cluster_matches_numerical_eigensystem(*pair_eos,
+                                                  pair_adiabatic_index);
+    test_one_cluster_matches_numerical_eigensystem(*pair_eos,
+                                                   pair_adiabatic_index);
     test_complementary_projection_keeps_glm_on_hll(*pair_eos,
                                                    pair_adiabatic_index);
     // cluster speeds of opposite signs, and both positive
-    test_two_cluster_methods_match_numeric_eigensystem(
-        *pair_eos, pair_adiabatic_index, 0.0);
-    test_two_cluster_methods_match_numeric_eigensystem(
-        *pair_eos, pair_adiabatic_index, 0.5);
-    const auto separation_from_yaml =
-        TestHelpers::test_factory_creation<evolution::BoundaryCorrection,
-                                           bc::Hllem>(
-            "Hllem:\n"
-            "  WavesToRestore: All\n"
-            "  DegeneracyTolerance: 1.0e-10\n"
-            "  MagneticFieldMagnitudeForHydro: 1.0e-30\n"
-            "  LightSpeedDensityCutoff: 1.0e-8\n"
-            "  NumericEigensystem: false\n"
-            "  TwoClusterMethod: Separation\n");
-    CHECK(dynamic_cast<const bc::Hllem&>(*separation_from_yaml) ==
-          bc::Hllem{bc::HllemWaves::All, 1.0e-10, 1.0e-30, 1.0e-8, false,
-                    bc::HllemTwoClusterMethod::Separation});
-    CHECK(dynamic_cast<const bc::Hllem&>(*separation_from_yaml) !=
-          bc::Hllem{bc::HllemWaves::All, 1.0e-10, 1.0e-30, 1.0e-8});
-    const auto guarded_from_yaml =
-        TestHelpers::test_factory_creation<evolution::BoundaryCorrection,
-                                           bc::Hllem>(
-            "Hllem:\n"
-            "  WavesToRestore: All\n"
-            "  DegeneracyTolerance: 1.0e-10\n"
-            "  MagneticFieldMagnitudeForHydro: 1.0e-30\n"
-            "  LightSpeedDensityCutoff: 1.0e-8\n"
-            "  NumericEigensystem: false\n"
-            "  TwoClusterMethod: NumericEigensystem\n");
-    CHECK_FALSE(dynamic_cast<const bc::Hllem&>(*guarded_from_yaml) !=
-                bc::Hllem{bc::HllemWaves::All, 1.0e-10, 1.0e-30, 1.0e-8});
+    test_two_clusters_match_numerical_eigensystem(*pair_eos,
+                                                  pair_adiabatic_index, 0.0);
+    test_two_clusters_match_numerical_eigensystem(*pair_eos,
+                                                  pair_adiabatic_index, 0.5);
+    test_two_clusters_next_to_zero_pressure(*pair_eos, pair_adiabatic_index);
   }
 
-  CHECK(bc::Hllem{bc::HllemWaves::All, 1.0e-10, 1.0e-30, 1.0e-8, true} !=
-        bc::Hllem{bc::HllemWaves::All, 1.0e-10, 1.0e-30, 1.0e-8});
   CHECK_FALSE(bc::Hllem{bc::HllemWaves::All, 1.0e-10, 1.0e-30, 1.0e-8} !=
               bc::Hllem{bc::HllemWaves::All, 1.0e-10, 1.0e-30, 1.0e-8});
   CHECK(bc::Hllem{bc::HllemWaves::All, 1.0e-10, 1.0e-30, 1.0e-8} !=
@@ -2046,13 +2175,6 @@ SPECTRE_TEST_CASE("Unit.GrMhd.ValenciaDivClean.BoundaryCorrections.Hllem",
   TestHelpers::evolution::dg::test_boundary_correction_conservation<system>(
       make_not_null(&gen),
       bc::Hllem{bc::HllemWaves::All, 1.0e-10, 1.0e-30, 1.0e-8},
-      Mesh<2>{5, Spectral::Basis::Legendre, Spectral::Quadrature::Gauss},
-      volume_data, ranges, helpers::ZeroOnSmoothSolution::Yes, 1.0e-12, true);
-
-  // ... and so is the numerical eigensystem, on random curved states
-  TestHelpers::evolution::dg::test_boundary_correction_conservation<system>(
-      make_not_null(&gen),
-      bc::Hllem{bc::HllemWaves::All, 1.0e-4, 1.0e-30, 1.0e-8, true},
       Mesh<2>{5, Spectral::Basis::Legendre, Spectral::Quadrature::Gauss},
       volume_data, ranges, helpers::ZeroOnSmoothSolution::Yes, 1.0e-12, true);
 
