@@ -963,6 +963,18 @@ void test_mhd_numerical_characteristics(const DataVector& used_for_size) {
           magnetic_field, rest_mass_density, specific_internal_energy,
           electron_fraction, lorentz_factor, specific_enthalpy, spatial_metric,
           inv_spatial_metric, unit_normal, eos_2d);
+      // Index placement of the magnetic field: the phi row is dF(phi)/dB^b =
+      // s_b and the phi column of the B^c rows is s^c, which differ in a
+      // curved metric.
+      for (size_t c = 0; c < 3; ++c) {
+        CHECK_ITERABLE_APPROX(characteristic_matrix.get(8, 3 + c),
+                              unit_normal.get(c));
+        DataVector normal_up{num_points, 0.0};
+        for (size_t j = 0; j < 3; ++j) {
+          normal_up += inv_spatial_metric.get(c, j) * unit_normal.get(j);
+        }
+        CHECK_ITERABLE_APPROX(characteristic_matrix.get(3 + c, 8), normal_up);
+      }
 
       constexpr double eigenvalue_tolerance = 1.0e-6;
       constexpr double eigensystem_tolerance = 1.0e-8;
@@ -2276,7 +2288,7 @@ void test_degeneracy_parameter_sweep(const bool output) {
 // absolute/relative entry difference vs the min eigenvalue gap, isolating the
 // cancellation in the matrix itself (independent of the eigen-decomposition).
 //
-// Isotropic non-flat metric, normal along x.  Two states: a hot moderate-sigma
+// Flat metric, normal along x.  Two states: a hot moderate-sigma
 // state and a cold state.  B_n/|B| is swept from ~0.5 down to ~1e-9.  TSV dump
 // guarded by SPECTRE_MATRIX_DUMP.  A CHECK verifies double==quad to ~1e-14 in
 // the well-conditioned regime (B_n/|B| ~ 0.3-0.5); failure there means the port
@@ -2284,10 +2296,13 @@ void test_degeneracy_parameter_sweep(const bool output) {
 void test_flux_jacobian_precision(const bool output) {
   const ScopedFpeState disable_fpes(false);
   constexpr size_t num_points = 1;
-  // Non-round adiabatic index and isotropic metric (see the parameter sweep).
+  // Non-round adiabatic index (see the parameter sweep).
   constexpr double adiabatic_index = 1.37;
   const EquationsOfState::IdealFluid<true> eos_2d(adiabatic_index, 0.0);
-  constexpr double metric_value = 1.17;
+  // A flat metric: the quad-precision matrix below is the generated expression
+  // of the flux Jacobian, whose magnetic-field rows and columns carry a lower
+  // index. It equals flux_jacobian_mhd (upper index) only for a flat metric.
+  constexpr double metric_value = 1.0;
 
   tnsr::ii<DataVector, 3, Frame::Inertial> spatial_metric{num_points, 0.0};
   spatial_metric.get(0, 0) = metric_value;

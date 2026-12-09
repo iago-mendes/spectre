@@ -2699,10 +2699,12 @@ void flux_jacobian_mhd(
     const tnsr::i<DataVector, 3>& unit_normal,
     const EquationsOfState::EquationOfState<true, ThermodynamicDim>&
         equation_of_state) {
-  // Conserved-variable GLM-Valencia characteristic matrix in the normal
-  // direction (lapse = 1, shift = 0), generated symbolically.
-  // Variable order: [S_x, S_y, S_z, B^x, B^y, B^z, D, tau, phi].  Mirrors
-  // flux_jacobian_hydro (same intermediate-quantity conventions).
+  // The flux Jacobian A = dF_n/dU of the GLM Valencia system in the direction
+  // of the unit normal s_a, at unit lapse and zero shift, for the conserved
+  // variables U = [S_i, B^i, D, tau, phi]. It is written in blocks with the
+  // derivatives of Z = rho h W^2 with respect to the conserved variables
+  // (Teukolsky's form); the row and column of S carry a lower index and those
+  // of B an upper one.
   const size_t num_points = get(rest_mass_density).size();
 
   // Sound speed squared and kappa = dp/d(eps) (same logic as
@@ -2764,442 +2766,171 @@ void flux_jacobian_mhd(
             square(get(rest_mass_density));
   }
 
-  // Named quantities matching matrix.txt.
-  const DataVector& restMassDensity = get(rest_mass_density);
-  const DataVector& lorentzFactor = get(lorentz_factor);
-  const DataVector& specificEnthalpy = get(specific_enthalpy);
-  const auto& spatialVelocity = spatial_velocity;
-  const auto& magneticField = magnetic_field;
-  const auto& unitNormal = unit_normal;
+  const DataVector& rho = get(rest_mass_density);
+  const DataVector& h = get(specific_enthalpy);
+  const DataVector w_sqrd = square(get(lorentz_factor));
+  const DataVector one_over_w_sqrd = 1.0 / w_sqrd;
+  const DataVector& cs_sqrd = soundSpeedSquared;
 
-  tnsr::I<DataVector, 3> unitVector(num_points);  // s^i = gamma^{ij} n_j
-  tnsr::i<DataVector, 3> spatialVelocityOneForm(num_points);  // v_i
-  tnsr::i<DataVector, 3> magneticFieldOneForm(num_points);    // B_i
+  // s^i, v_i, B_i and the scalar products
+  tnsr::I<DataVector, 3> s_up(num_points, 0.0);
+  tnsr::i<DataVector, 3> v_down(num_points, 0.0);
+  tnsr::i<DataVector, 3> b_down(num_points, 0.0);
   for (size_t i = 0; i < 3; ++i) {
-    unitVector.get(i) = 0.0;
-    spatialVelocityOneForm.get(i) = 0.0;
-    magneticFieldOneForm.get(i) = 0.0;
     for (size_t j = 0; j < 3; ++j) {
-      unitVector.get(i) += inv_spatial_metric.get(i, j) * unit_normal.get(j);
-      spatialVelocityOneForm.get(i) +=
-          spatial_metric.get(i, j) * spatial_velocity.get(j);
-      magneticFieldOneForm.get(i) +=
-          spatial_metric.get(i, j) * magnetic_field.get(j);
+      s_up.get(i) += inv_spatial_metric.get(i, j) * unit_normal.get(j);
+      v_down.get(i) += spatial_metric.get(i, j) * spatial_velocity.get(j);
+      b_down.get(i) += spatial_metric.get(i, j) * magnetic_field.get(j);
     }
   }
-
-  DataVector normalVelocity(num_points, 0.0);
-  DataVector normalMagneticField(num_points, 0.0);
-  DataVector magneticFieldDotVelocity(num_points, 0.0);
-  DataVector magneticFieldSquared(num_points, 0.0);
+  const tnsr::i<DataVector, 3>& s_down = unit_normal;
+  const tnsr::I<DataVector, 3>& v_up = spatial_velocity;
+  const tnsr::I<DataVector, 3>& b_up = magnetic_field;
+  DataVector v_n(num_points, 0.0);
+  DataVector b_n(num_points, 0.0);
+  DataVector b_dot_v(num_points, 0.0);
+  DataVector b_sqrd(num_points, 0.0);
   for (size_t i = 0; i < 3; ++i) {
-    normalVelocity += spatial_velocity.get(i) * unit_normal.get(i);
-    normalMagneticField += magnetic_field.get(i) * unit_normal.get(i);
-    magneticFieldDotVelocity +=
-        magnetic_field.get(i) * spatialVelocityOneForm.get(i);
-    magneticFieldSquared += magnetic_field.get(i) * magneticFieldOneForm.get(i);
+    v_n += v_up.get(i) * s_down.get(i);
+    b_n += b_up.get(i) * s_down.get(i);
+    b_dot_v += b_up.get(i) * v_down.get(i);
+    b_sqrd += b_up.get(i) * b_down.get(i);
   }
-  const DataVector comovingMagneticFieldSquared =
-      magneticFieldSquared / square(lorentzFactor) +
-      square(magneticFieldDotVelocity);
-  const DataVector Zvar =
-      restMassDensity * specificEnthalpy * square(lorentzFactor);
-  const DataVector Dvar = restMassDensity * lorentzFactor;
+  const DataVector comoving_b_sqrd = b_sqrd * one_over_w_sqrd + square(b_dot_v);
+  const DataVector z = rho * h * w_sqrd;
+  const DataVector d = rho * get(lorentz_factor);
+  const DataVector z_plus_b_sqrd = z + b_sqrd;
+  const DataVector one_over_z_plus_b_sqrd = 1.0 / z_plus_b_sqrd;
 
-  // --- generated matrix entries (As, from matrix.txt) ---
-  const auto x0 = Zvar + magneticFieldSquared;
-  const auto x1 = 1.0 / x0;
-  const auto x2 = magneticFieldDotVelocity * unitVector.get(0);
-  const auto x3 = 2 * normalMagneticField;
-  const auto x4 = soundSpeedSquared - 1;
-  const auto x5 = restMassDensity * x4;
-  const auto x6 = magneticFieldDotVelocity * x5;
-  const auto x7 = kappa + restMassDensity;
-  const auto x8 = magneticFieldSquared * x7;
-  const auto x9 = restMassDensity * soundSpeedSquared;
-  const auto x10 = kappa + x9;
-  const auto x11 = Zvar * x10;
-  const auto x12 = x11 + x8;
-  const auto x13 = magneticField.get(0) * x6 + spatialVelocity.get(0) * x12;
-  const auto x14 = square(lorentzFactor);
-  const auto x16 = magneticFieldDotVelocity * normalVelocity * x14;
-  const auto x17 = 2 * x14;
-  const auto x18 = normalMagneticField * (2 - x17) + x16;
-  const auto x19 = 1.0 / restMassDensity;
-  const auto x23 = square(magneticFieldDotVelocity);
-  const auto x24 = x14 * x23;
-  const auto x26 =
-      x19 / (Zvar * soundSpeedSquared * (x14 - 1) + soundSpeedSquared * x24 -
-             x14 * (Zvar + comovingMagneticFieldSquared));
-  const auto x27 = x18 * x26;
-  const auto x29 = unitVector.get(0) * x0;
-  const auto x31 = magneticFieldDotVelocity * normalMagneticField;
-  const auto x33 = -normalVelocity * x0 + x31;
-  const auto x35 =
-      x14 * (spatialVelocityOneForm.get(0) * x33 + unitNormal.get(0) * x0);
-  const auto x37 = normalVelocity * x0 - x31;
-  const auto x38 = unitVector.get(1) * x0;
-  const auto x39 = magneticField.get(1) * x6 + spatialVelocity.get(1) * x12;
-  const auto x40 = magneticFieldDotVelocity * unitVector.get(1);
-  const auto x42 = unitVector.get(2) * x0;
-  const auto x43 = magneticField.get(2) * x6 + spatialVelocity.get(2) * x12;
-  const auto x44 = magneticFieldDotVelocity * unitVector.get(2);
-  const auto x46 = x0 + x24;
-  const auto x48 = square(restMassDensity);
-  const auto x50 =
-      magneticFieldDotVelocity * spatialVelocity.get(0) * x14 *
-      (magneticFieldSquared * x10 + specificEnthalpy * x14 * x4 * x48 + x11);
-  const auto x52 =
-      x26 * (magneticField.get(0) *
-                 (Zvar * kappa - Zvar * restMassDensity -
-                  comovingMagneticFieldSquared * restMassDensity * x17 +
-                  restMassDensity * x24 * (soundSpeedSquared + 1) + x8) +
-             x50);
-  const auto x53 = x17 * x31;
-  const auto x54 = -magneticFieldDotVelocity * normalVelocity * x17 +
-                   normalMagneticField * (4 * x14 - 4);
-  const auto x55 =
-      Zvar * (kappa +
-              restMassDensity * (-soundSpeedSquared * (x17 - 2) + x17 - 1)) -
-      x24 * x5 + x8;
-  const auto x57 = x26 * x3;
-  const auto x58 = x26 * (magneticField.get(0) * x55 + x50);
-  const auto x59 = normalMagneticField * x17;
-  const auto x62 = x1 / x14;
-  const auto x63 =
-      magneticFieldDotVelocity * spatialVelocity.get(1) * x14 *
-      (magneticFieldSquared * x10 + specificEnthalpy * x14 * x4 * x48 + x11);
-  const auto x64 =
-      x26 * (magneticField.get(1) *
-                 (Zvar * kappa - Zvar * restMassDensity -
-                  comovingMagneticFieldSquared * restMassDensity * x17 +
-                  restMassDensity * x24 * (soundSpeedSquared + 1) + x8) +
-             x63);
-  const auto x66 = x26 * (magneticField.get(1) * x55 + x63);
-  const auto x68 =
-      magneticFieldDotVelocity * spatialVelocity.get(2) * x14 *
-      (magneticFieldSquared * x10 + specificEnthalpy * x14 * x4 * x48 + x11);
-  const auto x69 =
-      x26 * (magneticField.get(2) *
-                 (Zvar * kappa - Zvar * restMassDensity -
-                  comovingMagneticFieldSquared * restMassDensity * x17 +
-                  restMassDensity * x24 * (soundSpeedSquared + 1) + x8) +
-             x68);
-  const auto x71 = x26 * (magneticField.get(2) * x55 + x68);
-  const auto x73 = cube(lorentzFactor);
-  const auto x75 = x0 * (Zvar * (-kappa + x9) + restMassDensity * x7 * x73);
-  const auto x81 = -Zvar * lorentzFactor * soundSpeedSquared * (x14 - 1) -
-                   soundSpeedSquared * x23 * x73 +
-                   x73 * (Zvar + comovingMagneticFieldSquared);
-  const auto x86 = x0 * x14 * x7;
-  const auto x87 = -soundSpeedSquared * x24 +
-                   soundSpeedSquared * (-Zvar * x14 + Zvar) +
-                   x14 * (Zvar + comovingMagneticFieldSquared);
-  const auto x92 =
-      x14 * (spatialVelocityOneForm.get(1) * x33 + unitNormal.get(1) * x0);
-  const auto x97 =
-      x14 * (spatialVelocityOneForm.get(2) * x33 + unitNormal.get(2) * x0);
-  const auto x100 = x14 * x26;
-  const auto x101 = x100 * x13;
-  const auto x104 = x100 * x39;
-  const auto x105 = normalVelocity * x100;
-  const auto x107 = x100 * x43;
-  const auto x116 =
-      1 / (x48 * (Zvar * lorentzFactor * soundSpeedSquared * (x14 - 1) +
-                  soundSpeedSquared * x23 * x73 -
-                  x73 * (Zvar + comovingMagneticFieldSquared)));
-  const auto x125 = Zvar * normalVelocity;
-  const auto x126 = x125 + x31;
-  const auto x129 = x1 / Zvar;
-  const auto x130 = Dvar * x129;
-  const auto x141 = 2 * x125 + x31;
-  characteristic_matrix->get(0, 0) =
-      x1 * (magneticFieldOneForm.get(0) *
-                (spatialVelocity.get(0) * x3 + x13 * x27 - x2) +
-            spatialVelocityOneForm.get(0) * x29 + x13 * x26 * x35 + x37);
-  characteristic_matrix->get(0, 1) =
-      x1 * (magneticFieldOneForm.get(0) *
-                (spatialVelocity.get(1) * x3 + x27 * x39 - x40) +
-            spatialVelocityOneForm.get(0) * x38 + x26 * x35 * x39);
-  characteristic_matrix->get(0, 2) =
-      x1 * (magneticFieldOneForm.get(0) *
-                (spatialVelocity.get(2) * x3 + x27 * x43 - x44) +
-            spatialVelocityOneForm.get(0) * x42 + x26 * x35 * x43);
-  characteristic_matrix->get(0, 3) =
-      x62 * (-magneticFieldOneForm.get(0) *
-                 (magneticField.get(0) * x54 - spatialVelocity.get(0) * x53 +
-                  unitVector.get(0) * x46 - x16 * x58 -
-                  x57 * (magneticField.get(0) * x55 + x50) + x58 * x59) -
-             normalMagneticField * x46 + x35 * x52);
-  characteristic_matrix->get(0, 4) =
-      x62 * (-magneticFieldOneForm.get(0) *
-                 (magneticField.get(1) * x54 - spatialVelocity.get(1) * x53 +
-                  unitVector.get(1) * x46 - x16 * x66 -
-                  x57 * (magneticField.get(1) * x55 + x63) + x59 * x66) +
-             x35 * x64);
-  characteristic_matrix->get(0, 5) =
-      x62 * (-magneticFieldOneForm.get(0) *
-                 (magneticField.get(2) * x54 - spatialVelocity.get(2) * x53 +
-                  unitVector.get(2) * x46 - x16 * x71 -
-                  x57 * (magneticField.get(2) * x55 + x68) + x59 * x71) +
-             x35 * x69);
-  characteristic_matrix->get(0, 6) =
-      x62 *
-      (magneticFieldOneForm.get(0) * x18 * x75 +
-       x14 * (spatialVelocityOneForm.get(0) * x33 * x75 -
-              unitNormal.get(0) * x0 * (x48 * x81 - x75))) /
-      (x48 * x81);
-  characteristic_matrix->get(0, 7) =
-      x1 * x19 *
-      (magneticFieldOneForm.get(0) * x0 * x18 * x7 +
-       spatialVelocityOneForm.get(0) * x33 * x86 -
-       unitNormal.get(0) * x0 * (restMassDensity * x87 - x86)) /
-      x87;
-  characteristic_matrix->get(0, 8) = 0;
-  characteristic_matrix->get(1, 0) =
-      x1 * (magneticFieldOneForm.get(1) *
-                (spatialVelocity.get(0) * x3 + x13 * x27 - x2) +
-            spatialVelocityOneForm.get(1) * x29 + x13 * x26 * x92);
-  characteristic_matrix->get(1, 1) =
-      x1 * (magneticFieldOneForm.get(1) *
-                (spatialVelocity.get(1) * x3 + x27 * x39 - x40) +
-            spatialVelocityOneForm.get(1) * x38 + x26 * x39 * x92 + x37);
-  characteristic_matrix->get(1, 2) =
-      x1 * (magneticFieldOneForm.get(1) *
-                (spatialVelocity.get(2) * x3 + x27 * x43 - x44) +
-            spatialVelocityOneForm.get(1) * x42 + x26 * x43 * x92);
-  characteristic_matrix->get(1, 3) =
-      x62 * (-magneticFieldOneForm.get(1) *
-                 (magneticField.get(0) * x54 - spatialVelocity.get(0) * x53 +
-                  unitVector.get(0) * x46 - x16 * x58 -
-                  x57 * (magneticField.get(0) * x55 + x50) + x58 * x59) +
-             x52 * x92);
-  characteristic_matrix->get(1, 4) =
-      x62 * (-magneticFieldOneForm.get(1) *
-                 (magneticField.get(1) * x54 - spatialVelocity.get(1) * x53 +
-                  unitVector.get(1) * x46 - x16 * x66 -
-                  x57 * (magneticField.get(1) * x55 + x63) + x59 * x66) -
-             normalMagneticField * x46 + x64 * x92);
-  characteristic_matrix->get(1, 5) =
-      x62 * (-magneticFieldOneForm.get(1) *
-                 (magneticField.get(2) * x54 - spatialVelocity.get(2) * x53 +
-                  unitVector.get(2) * x46 - x16 * x71 -
-                  x57 * (magneticField.get(2) * x55 + x68) + x59 * x71) +
-             x69 * x92);
-  characteristic_matrix->get(1, 6) =
-      x62 *
-      (magneticFieldOneForm.get(1) * x18 * x75 +
-       x14 * (spatialVelocityOneForm.get(1) * x33 * x75 -
-              unitNormal.get(1) * x0 * (x48 * x81 - x75))) /
-      (x48 * x81);
-  characteristic_matrix->get(1, 7) =
-      x1 * x19 *
-      (magneticFieldOneForm.get(1) * x0 * x18 * x7 +
-       spatialVelocityOneForm.get(1) * x33 * x86 -
-       unitNormal.get(1) * x0 * (restMassDensity * x87 - x86)) /
-      x87;
-  characteristic_matrix->get(1, 8) = 0;
-  characteristic_matrix->get(2, 0) =
-      x1 * (magneticFieldOneForm.get(2) *
-                (spatialVelocity.get(0) * x3 + x13 * x27 - x2) +
-            spatialVelocityOneForm.get(2) * x29 + x13 * x26 * x97);
-  characteristic_matrix->get(2, 1) =
-      x1 * (magneticFieldOneForm.get(2) *
-                (spatialVelocity.get(1) * x3 + x27 * x39 - x40) +
-            spatialVelocityOneForm.get(2) * x38 + x26 * x39 * x97);
-  characteristic_matrix->get(2, 2) =
-      x1 * (magneticFieldOneForm.get(2) *
-                (spatialVelocity.get(2) * x3 + x27 * x43 - x44) +
-            spatialVelocityOneForm.get(2) * x42 + x26 * x43 * x97 + x37);
-  characteristic_matrix->get(2, 3) =
-      x62 * (-magneticFieldOneForm.get(2) *
-                 (magneticField.get(0) * x54 - spatialVelocity.get(0) * x53 +
-                  unitVector.get(0) * x46 - x16 * x58 -
-                  x57 * (magneticField.get(0) * x55 + x50) + x58 * x59) +
-             x52 * x97);
-  characteristic_matrix->get(2, 4) =
-      x62 * (-magneticFieldOneForm.get(2) *
-                 (magneticField.get(1) * x54 - spatialVelocity.get(1) * x53 +
-                  unitVector.get(1) * x46 - x16 * x66 -
-                  x57 * (magneticField.get(1) * x55 + x63) + x59 * x66) +
-             x64 * x97);
-  characteristic_matrix->get(2, 5) =
-      x62 * (-magneticFieldOneForm.get(2) *
-                 (magneticField.get(2) * x54 - spatialVelocity.get(2) * x53 +
-                  unitVector.get(2) * x46 - x16 * x71 -
-                  x57 * (magneticField.get(2) * x55 + x68) + x59 * x71) -
-             normalMagneticField * x46 + x69 * x97);
-  characteristic_matrix->get(2, 6) =
-      x62 *
-      (magneticFieldOneForm.get(2) * x18 * x75 +
-       x14 * (spatialVelocityOneForm.get(2) * x33 * x75 -
-              unitNormal.get(2) * x0 * (x48 * x81 - x75))) /
-      (x48 * x81);
-  characteristic_matrix->get(2, 7) =
-      x1 * x19 *
-      (magneticFieldOneForm.get(2) * x0 * x18 * x7 +
-       spatialVelocityOneForm.get(2) * x33 * x86 -
-       unitNormal.get(2) * x0 * (restMassDensity * x87 - x86)) /
-      x87;
-  characteristic_matrix->get(2, 8) = 0;
-  characteristic_matrix->get(3, 0) =
-      x1 * (magneticFieldOneForm.get(0) *
-                (-normalVelocity * x101 + unitVector.get(0)) +
-            normalMagneticField * (spatialVelocityOneForm.get(0) * x101 - 1));
-  characteristic_matrix->get(3, 1) =
-      x1 * (magneticFieldOneForm.get(0) * (unitVector.get(1) - x105 * x39) +
-            normalMagneticField * spatialVelocityOneForm.get(0) * x104);
-  characteristic_matrix->get(3, 2) =
-      x1 * (magneticFieldOneForm.get(0) * (unitVector.get(2) - x105 * x43) +
-            normalMagneticField * spatialVelocityOneForm.get(0) * x107);
-  characteristic_matrix->get(3, 3) =
-      x1 *
-      (magneticFieldOneForm.get(0) * (-normalVelocity * x52 + x2) +
-       spatialVelocityOneForm.get(0) * (normalMagneticField * x52 - x29) + x37);
-  characteristic_matrix->get(3, 4) =
-      x1 * (magneticFieldOneForm.get(0) * (-normalVelocity * x64 + x40) +
-            spatialVelocityOneForm.get(0) * (normalMagneticField * x64 - x38));
-  characteristic_matrix->get(3, 5) =
-      x1 * (magneticFieldOneForm.get(0) * (-normalVelocity * x69 + x44) +
-            spatialVelocityOneForm.get(0) * (normalMagneticField * x69 - x42));
-  characteristic_matrix->get(3, 6) =
-      x116 * (Zvar * (-kappa + x9) + restMassDensity * x7 * x73) *
-      (magneticFieldOneForm.get(0) * normalVelocity -
-       normalMagneticField * spatialVelocityOneForm.get(0));
-  characteristic_matrix->get(3, 7) =
-      x100 * x7 *
-      (magneticFieldOneForm.get(0) * normalVelocity -
-       normalMagneticField * spatialVelocityOneForm.get(0));
-  characteristic_matrix->get(3, 8) = unitNormal.get(0);
-  characteristic_matrix->get(4, 0) =
-      x1 * (magneticFieldOneForm.get(1) *
-                (-normalVelocity * x101 + unitVector.get(0)) +
-            normalMagneticField * spatialVelocityOneForm.get(1) * x101);
-  characteristic_matrix->get(4, 1) =
-      x1 * (magneticFieldOneForm.get(1) * (unitVector.get(1) - x105 * x39) +
-            normalMagneticField * (spatialVelocityOneForm.get(1) * x104 - 1));
-  characteristic_matrix->get(4, 2) =
-      x1 * (magneticFieldOneForm.get(1) * (unitVector.get(2) - x105 * x43) +
-            normalMagneticField * spatialVelocityOneForm.get(1) * x107);
-  characteristic_matrix->get(4, 3) =
-      x1 * (magneticFieldOneForm.get(1) * (-normalVelocity * x52 + x2) +
-            spatialVelocityOneForm.get(1) * (normalMagneticField * x52 - x29));
-  characteristic_matrix->get(4, 4) =
-      x1 *
-      (magneticFieldOneForm.get(1) * (-normalVelocity * x64 + x40) +
-       spatialVelocityOneForm.get(1) * (normalMagneticField * x64 - x38) + x37);
-  characteristic_matrix->get(4, 5) =
-      x1 * (magneticFieldOneForm.get(1) * (-normalVelocity * x69 + x44) +
-            spatialVelocityOneForm.get(1) * (normalMagneticField * x69 - x42));
-  characteristic_matrix->get(4, 6) =
-      x116 * (Zvar * (-kappa + x9) + restMassDensity * x7 * x73) *
-      (magneticFieldOneForm.get(1) * normalVelocity -
-       normalMagneticField * spatialVelocityOneForm.get(1));
-  characteristic_matrix->get(4, 7) =
-      x100 * x7 *
-      (magneticFieldOneForm.get(1) * normalVelocity -
-       normalMagneticField * spatialVelocityOneForm.get(1));
-  characteristic_matrix->get(4, 8) = unitNormal.get(1);
-  characteristic_matrix->get(5, 0) =
-      x1 * (magneticFieldOneForm.get(2) *
-                (-normalVelocity * x101 + unitVector.get(0)) +
-            normalMagneticField * spatialVelocityOneForm.get(2) * x101);
-  characteristic_matrix->get(5, 1) =
-      x1 * (magneticFieldOneForm.get(2) * (unitVector.get(1) - x105 * x39) +
-            normalMagneticField * spatialVelocityOneForm.get(2) * x104);
-  characteristic_matrix->get(5, 2) =
-      x1 * (magneticFieldOneForm.get(2) * (unitVector.get(2) - x105 * x43) +
-            normalMagneticField * (spatialVelocityOneForm.get(2) * x107 - 1));
-  characteristic_matrix->get(5, 3) =
-      x1 * (magneticFieldOneForm.get(2) * (-normalVelocity * x52 + x2) +
-            spatialVelocityOneForm.get(2) * (normalMagneticField * x52 - x29));
-  characteristic_matrix->get(5, 4) =
-      x1 * (magneticFieldOneForm.get(2) * (-normalVelocity * x64 + x40) +
-            spatialVelocityOneForm.get(2) * (normalMagneticField * x64 - x38));
-  characteristic_matrix->get(5, 5) =
-      x1 *
-      (magneticFieldOneForm.get(2) * (-normalVelocity * x69 + x44) +
-       spatialVelocityOneForm.get(2) * (normalMagneticField * x69 - x42) + x37);
-  characteristic_matrix->get(5, 6) =
-      x116 * (Zvar * (-kappa + x9) + restMassDensity * x7 * x73) *
-      (magneticFieldOneForm.get(2) * normalVelocity -
-       normalMagneticField * spatialVelocityOneForm.get(2));
-  characteristic_matrix->get(5, 7) =
-      x100 * x7 *
-      (magneticFieldOneForm.get(2) * normalVelocity -
-       normalMagneticField * spatialVelocityOneForm.get(2));
-  characteristic_matrix->get(5, 8) = unitNormal.get(2);
-  characteristic_matrix->get(6, 0) =
-      x130 * (Zvar * unitVector.get(0) +
-              magneticField.get(0) * normalMagneticField - x101 * x126);
-  characteristic_matrix->get(6, 1) =
-      x130 * (Zvar * unitVector.get(1) +
-              magneticField.get(1) * normalMagneticField - x104 * x126);
-  characteristic_matrix->get(6, 2) =
-      x130 * (Zvar * unitVector.get(2) +
-              magneticField.get(2) * normalMagneticField - x107 * x126);
-  characteristic_matrix->get(6, 3) =
-      x130 *
-      (Zvar * normalMagneticField * spatialVelocity.get(0) + Zvar * x2 +
-       magneticFieldSquared * normalMagneticField * spatialVelocity.get(0) -
-       magneticField.get(0) * x141 - x125 * x58 - x31 * x58);
-  characteristic_matrix->get(6, 4) =
-      x130 *
-      (Zvar * normalMagneticField * spatialVelocity.get(1) + Zvar * x40 +
-       magneticFieldSquared * normalMagneticField * spatialVelocity.get(1) -
-       magneticField.get(1) * x141 - x125 * x66 - x31 * x66);
-  characteristic_matrix->get(6, 5) =
-      x130 *
-      (Zvar * normalMagneticField * spatialVelocity.get(2) + Zvar * x44 +
-       magneticFieldSquared * normalMagneticField * spatialVelocity.get(2) -
-       magneticField.get(2) * x141 - x125 * x71 - x31 * x71);
-  characteristic_matrix->get(6, 6) =
-      x129 * (Dvar * x116 * x31 * x75 + x125 * (Dvar * x116 * x75 + x0));
-  characteristic_matrix->get(6, 7) =
-      Dvar * x126 * x19 * x7 /
-      (Zvar * (Zvar * (-soundSpeedSquared / x14 + x4) -
-               comovingMagneticFieldSquared + soundSpeedSquared * x23));
-  characteristic_matrix->get(6, 8) = 0;
-  characteristic_matrix->get(7, 0) =
-      x129 * (-Dvar * magneticField.get(0) * normalMagneticField +
-              Dvar * x101 * x126 + Zvar * unitVector.get(0) * (-Dvar + x0));
-  characteristic_matrix->get(7, 1) =
-      x129 * (-Dvar * magneticField.get(1) * normalMagneticField +
-              Dvar * x104 * x126 + Zvar * unitVector.get(1) * (-Dvar + x0));
-  characteristic_matrix->get(7, 2) =
-      x129 * (-Dvar * magneticField.get(2) * normalMagneticField +
-              Dvar * x107 * x126 + Zvar * unitVector.get(2) * (-Dvar + x0));
-  characteristic_matrix->get(7, 3) =
-      x130 *
-      (-Zvar * normalMagneticField * spatialVelocity.get(0) - Zvar * x2 -
-       magneticFieldSquared * normalMagneticField * spatialVelocity.get(0) +
-       magneticField.get(0) * x141 + x125 * x58 + x31 * x58);
-  characteristic_matrix->get(7, 4) =
-      x130 *
-      (-Zvar * normalMagneticField * spatialVelocity.get(1) - Zvar * x40 -
-       magneticFieldSquared * normalMagneticField * spatialVelocity.get(1) +
-       magneticField.get(1) * x141 + x125 * x66 + x31 * x66);
-  characteristic_matrix->get(7, 5) =
-      x130 *
-      (-Zvar * normalMagneticField * spatialVelocity.get(2) - Zvar * x44 -
-       magneticFieldSquared * normalMagneticField * spatialVelocity.get(2) +
-       magneticField.get(2) * x141 + x125 * x71 + x31 * x71);
-  characteristic_matrix->get(7, 6) =
-      -x129 * (Dvar * x116 * x31 * x75 + x125 * (Dvar * x116 * x75 + x0));
-  characteristic_matrix->get(7, 7) =
-      -Dvar * x126 * x19 * x7 /
-      (Zvar * (Zvar * (-soundSpeedSquared / x14 + x4) -
-               comovingMagneticFieldSquared + soundSpeedSquared * x23));
-  characteristic_matrix->get(7, 8) = 0;
-  characteristic_matrix->get(8, 0) = 0;
-  characteristic_matrix->get(8, 1) = 0;
-  characteristic_matrix->get(8, 2) = 0;
-  characteristic_matrix->get(8, 3) = unitVector.get(0);
-  characteristic_matrix->get(8, 4) = unitVector.get(1);
-  characteristic_matrix->get(8, 5) = unitVector.get(2);
-  characteristic_matrix->get(8, 6) = 0;
-  characteristic_matrix->get(8, 7) = 0;
-  characteristic_matrix->get(8, 8) = 0;
+  // The derivatives of Z with respect to tau, D, S_i (upper and lower index)
+  // and B^i (upper and lower index)
+  const DataVector one_over_denominator =
+      1.0 / (rho * (-comoving_b_sqrd + cs_sqrd * square(b_dot_v) +
+                    h * rho * (cs_sqrd * (w_sqrd - 1.0) - w_sqrd)));
+  const DataVector dz_dtau =
+      -(kappa + rho) * z_plus_b_sqrd * one_over_denominator;
+  const DataVector dz_dd = -(kappa * (get(lorentz_factor) - h) +
+                             rho * (cs_sqrd * h + get(lorentz_factor))) *
+                           z_plus_b_sqrd * one_over_denominator /
+                           get(lorentz_factor);
+  const DataVector dz_ds_b_coefficient =
+      (cs_sqrd - 1.0) * b_dot_v * rho * one_over_denominator;
+  const DataVector dz_ds_v_coefficient =
+      (kappa * z_plus_b_sqrd + rho * (b_sqrd + cs_sqrd * z)) *
+      one_over_denominator;
+  const DataVector dz_db_b_coefficient =
+      (kappa * z_plus_b_sqrd +
+       rho * (b_sqrd +
+              z * (2.0 * w_sqrd - 1.0 - 2.0 * cs_sqrd * (w_sqrd - 1.0)))) *
+      one_over_denominator * one_over_w_sqrd;
+  // The S_i in dZ/dB^i is (Z + B^2) v_i - (B.v) B_i, which is split between
+  // the coefficients of v_i and B_i.
+  const DataVector dz_db_v_coefficient =
+      b_dot_v *
+      (b_sqrd * rho + kappa * z_plus_b_sqrd + cs_sqrd * rho * z +
+       (cs_sqrd - 1.0) * rho * z_plus_b_sqrd) *
+      one_over_denominator;
+  const DataVector dz_db_b_coefficient_from_s =
+      -(cs_sqrd - 1.0) * rho * square(b_dot_v) * one_over_denominator;
+  tnsr::I<DataVector, 3> dz_ds_up(num_points);
+  tnsr::i<DataVector, 3> dz_db_down(num_points);
+  // t_i = 2 B_i + dZ/dB^i
+  tnsr::i<DataVector, 3> t_down(num_points);
+  for (size_t i = 0; i < 3; ++i) {
+    dz_ds_up.get(i) =
+        dz_ds_b_coefficient * b_up.get(i) + dz_ds_v_coefficient * v_up.get(i);
+    dz_db_down.get(i) =
+        (dz_db_b_coefficient + dz_db_b_coefficient_from_s) * b_down.get(i) +
+        dz_db_v_coefficient * v_down.get(i);
+    t_down.get(i) = 2.0 * b_down.get(i) + dz_db_down.get(i);
+  }
+
+  for (size_t m = 0; m < 9; ++m) {
+    for (size_t n = 0; n < 9; ++n) {
+      characteristic_matrix->get(m, n) = 0.0;
+    }
+  }
+  // D (v_n + B_n (B.v) / Z) / (Z + B^2): the mass flux per unit Z
+  const DataVector mass_flux_per_z =
+      d * (b_n * b_dot_v + z * v_n) * one_over_z_plus_b_sqrd / z;
+  for (size_t c = 0; c < 3; ++c) {
+    for (size_t b = 0; b < 3; ++b) {
+      // Rows of S_c
+      characteristic_matrix->get(c, b) =
+          s_up.get(b) * v_down.get(c) +
+          dz_ds_up.get(b) * (s_down.get(c) - v_n * v_down.get(c)) +
+          (b_down.get(c) * b_dot_v * (dz_ds_up.get(b) * v_n - s_up.get(b)) +
+           b_n * (b_dot_v * dz_ds_up.get(b) * v_down.get(c) +
+                  2.0 * b_down.get(c) *
+                      (v_up.get(b) +
+                       dz_ds_up.get(b) * (one_over_w_sqrd - 1.0)))) *
+              one_over_z_plus_b_sqrd;
+      characteristic_matrix->get(c, 3 + b) =
+          -(b_down.get(c) * s_down.get(b) + b_n * spatial_metric.get(b, c)) *
+              one_over_w_sqrd +
+          t_down.get(b) * (s_down.get(c) - v_n * v_down.get(c)) +
+          (-(b_down.get(c) * s_down.get(b) + b_n * spatial_metric.get(b, c)) *
+               square(b_dot_v) +
+           b_dot_v * (b_down.get(c) * (dz_db_down.get(b) * v_n +
+                                       2.0 * b_n * v_down.get(b)) +
+                      b_n * dz_db_down.get(b) * v_down.get(c) +
+                      2.0 * b_down.get(b) *
+                          (b_down.get(c) * v_n + b_n * v_down.get(c))) -
+           2.0 * b_n * b_down.get(c) * t_down.get(b) *
+               (1.0 - one_over_w_sqrd)) *
+              one_over_z_plus_b_sqrd;
+      // Rows of B^c
+      characteristic_matrix->get(3 + c, b) =
+          (b_up.get(c) * (s_up.get(b) - dz_ds_up.get(b) * v_n) +
+           b_n *
+               (dz_ds_up.get(b) * v_up.get(c) - inv_spatial_metric.get(b, c))) *
+          one_over_z_plus_b_sqrd;
+      characteristic_matrix->get(3 + c, 3 + b) =
+          -s_down.get(b) * v_up.get(c) +
+          (b_up.get(c) * (s_down.get(b) * b_dot_v - t_down.get(b) * v_n) +
+           b_n * t_down.get(b) * v_up.get(c)) *
+              one_over_z_plus_b_sqrd;
+    }
+    characteristic_matrix->get(c, c) +=
+        v_n - b_n * b_dot_v * one_over_z_plus_b_sqrd;
+    characteristic_matrix->get(3 + c, 3 + c) +=
+        v_n - b_n * b_dot_v * one_over_z_plus_b_sqrd;
+    // The S_c and B^c rows of the D and tau columns
+    const DataVector s_row =
+        -v_n * v_down.get(c) + s_down.get(c) +
+        (b_down.get(c) * b_dot_v * v_n +
+         b_n * (b_dot_v * v_down.get(c) +
+                2.0 * b_down.get(c) * (one_over_w_sqrd - 1.0))) *
+            one_over_z_plus_b_sqrd;
+    const DataVector b_row =
+        (b_n * v_up.get(c) - b_up.get(c) * v_n) * one_over_z_plus_b_sqrd;
+    characteristic_matrix->get(c, 6) = dz_dd * s_row - s_down.get(c);
+    characteristic_matrix->get(c, 7) = dz_dtau * s_row - s_down.get(c);
+    characteristic_matrix->get(3 + c, 6) = dz_dd * b_row;
+    characteristic_matrix->get(3 + c, 7) = dz_dtau * b_row;
+    characteristic_matrix->get(3 + c, 8) = s_up.get(c);
+    // The D, tau and phi rows of the S_c and B^c columns (c is the column)
+    characteristic_matrix->get(6, c) =
+        d *
+        (b_n * (b_up.get(c) - dz_ds_up.get(c) * b_dot_v) +
+         z * (s_up.get(c) - dz_ds_up.get(c) * v_n)) *
+        one_over_z_plus_b_sqrd / z;
+    characteristic_matrix->get(7, c) =
+        s_up.get(c) - characteristic_matrix->get(6, c);
+    characteristic_matrix->get(6, 3 + c) =
+        d *
+            (-b_n * b_dot_v * (b_down.get(c) + dz_db_down.get(c)) +
+             z * (s_down.get(c) * b_dot_v - t_down.get(c) * v_n)) *
+            one_over_z_plus_b_sqrd / z +
+        b_n * d * v_down.get(c) / z;
+    characteristic_matrix->get(7, 3 + c) =
+        -characteristic_matrix->get(6, 3 + c);
+    characteristic_matrix->get(8, 3 + c) = s_down.get(c);
+  }
+  characteristic_matrix->get(6, 6) = v_n - dz_dd * mass_flux_per_z;
+  characteristic_matrix->get(6, 7) = -dz_dtau * mass_flux_per_z;
+  characteristic_matrix->get(7, 6) = -characteristic_matrix->get(6, 6);
+  characteristic_matrix->get(7, 7) = -characteristic_matrix->get(6, 7);
 }
 
 template <size_t MatrixSize, size_t ThermodynamicDim>
