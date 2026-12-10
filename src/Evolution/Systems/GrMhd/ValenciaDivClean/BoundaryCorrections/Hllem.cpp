@@ -39,6 +39,7 @@
 #include "Utilities/ErrorHandling/FloatingPointExceptions.hpp"
 #include "Utilities/Gsl.hpp"
 #include "Utilities/Serialization/PupStlCpp17.hpp"
+#include "Utilities/StdHelpers.hpp"
 
 namespace grmhd::ValenciaDivClean::BoundaryCorrections {
 
@@ -802,6 +803,18 @@ void Hllem::dg_boundary_terms(
       gsl::at(lambda, k) = phys_speeds.get(k)[pt];
     }
     clusters_at[pt] = find_clusters(lambda, degeneracy_tolerance_);
+    size_t number_of_restored_clusters = 0;
+    for (size_t c = 0; c < clusters_at[pt].size; ++c) {
+      if (is_restored_cluster(gsl::at(clusters_at[pt].clusters, c))) {
+        ++number_of_restored_clusters;
+      }
+    }
+    if (number_of_restored_clusters > 2) {
+      ERROR("HLLEM found " << number_of_restored_clusters
+                           << " clusters of degenerate restored waves, but "
+                              "at most two can be separated. The speeds are "
+                           << lambda << ".");
+    }
     if (clusters_at[pt].size == 2 and
         is_restored_cluster(clusters_at[pt].clusters[0]) and
         is_restored_cluster(clusters_at[pt].clusters[1])) {
@@ -936,9 +949,9 @@ void Hllem::dg_boundary_terms(
       }
     }
     // Two clusters of which one is not restored cannot be separated here
-    // (dU_deg holds the jump of both), so both stay on the HLL flux. More than
-    // two clusters do not occur among the restored waves (paper App. C); they
-    // would stay on the HLL flux as well.
+    // (dU_deg holds the jump of both), so both stay on the HLL flux. The same
+    // holds for more than two clusters of which at most two are restored. More
+    // than two restored clusters are an error above.
 
     for (size_t n = 0; n < 9; ++n) {
       gsl::at(antidiff, n)[pt] = coeff[pt] * gsl::at(restored_jump, n);
