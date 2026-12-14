@@ -237,6 +237,111 @@ class TestBinary(unittest.TestCase):
                 to_numpy(values[name]), 0.0, rtol=0.0, atol=1e-14
             )
 
+    def test_tanh_step_weights(self):
+        # Steps at these distances from the holes, with these widths
+        centers, widths = [3.0, 4.0], [0.6, 0.9]
+        params = dict(PARAMS, falloff_widths=None)
+        binary = Binary(**params, tanh_step_weights=(centers, widths))
+        distances = [
+            np.sqrt(
+                np.sum(
+                    (self.x - np.asarray(self.centers[i])[:, None]) ** 2,
+                    axis=0,
+                )
+            )
+            for i in range(2)
+        ]
+        expected_weights = [
+            0.5 - 0.5 * np.tanh((distances[i] - centers[i]) / widths[i])
+            for i in range(2)
+        ]
+        # The weights, and the weights with twice the length scale
+        weights = binary.weights(self.x_t)
+        wide_weights = binary.weights(self.x_t, length_scale=2.0)
+        for i in range(2):
+            npt.assert_allclose(
+                np.asarray(weights[i]), expected_weights[i], rtol=0, atol=1e-15
+            )
+            npt.assert_allclose(
+                np.asarray(wide_weights[i]),
+                0.5
+                - 0.5 * np.tanh((0.5 * distances[i] - centers[i]) / widths[i]),
+                rtol=0,
+                atol=1e-15,
+            )
+        # The superposition with these weights
+        g, K = [
+            to_numpy(v)
+            for v in binary.variables(
+                self.x_t,
+                ["Conformal(SpatialMetric)", "TraceExtrinsicCurvature"],
+            ).values()
+        ]
+        flat = np.broadcast_to(np.eye(3)[:, :, None], g.shape)
+        g_expected, K_expected = np.array(flat), np.zeros_like(K)
+        for i, (mass, spin) in enumerate(
+            [
+                (PARAMS["mass_left"], PARAMS["dimensionless_spin_left"]),
+                (PARAMS["mass_right"], PARAMS["dimensionless_spin_right"]),
+            ]
+        ):
+            gamma, trK = isolated(
+                self.x,
+                self.centers[i],
+                mass,
+                spin,
+                ["SpatialMetric", "TraceExtrinsicCurvature"],
+            )
+            g_expected += expected_weights[i] * (gamma - flat)
+            K_expected += expected_weights[i] * trK
+        npt.assert_allclose(g, g_expected, rtol=0.0, atol=1e-14)
+        npt.assert_allclose(K, K_expected, rtol=0.0, atol=1e-14)
+        # The Gaussians and no weights through the same function
+        for i in range(2):
+            npt.assert_allclose(
+                np.asarray(self.binary.weights(self.x_t)[i]),
+                np.exp(-(distances[i] ** 2) / PARAMS["falloff_widths"][i] ** 2),
+                rtol=0,
+                atol=1e-15,
+            )
+            npt.assert_array_equal(
+                np.asarray(Binary(**params).weights(self.x_t)[i]), 1.0
+            )
+
+    def test_two_scale_weights(self):
+        outer_radius, outer_width, exclusion_radii = 50.0, 10.0, [1.5, 2.5]
+        binary = Binary(
+            **dict(PARAMS, falloff_widths=None),
+            two_scale_weights=(outer_radius, outer_width, exclusion_radii),
+        )
+        distances = [
+            np.sqrt(
+                np.sum(
+                    (self.x - np.asarray(self.centers[i])[:, None]) ** 2,
+                    axis=0,
+                )
+            )
+            for i in range(2)
+        ]
+        weights = binary.weights(self.x_t)
+        for i in range(2):
+            other = 1 - i
+            npt.assert_allclose(
+                np.asarray(weights[i]),
+                (
+                    0.5
+                    - 0.5 * np.tanh((distances[i] - outer_radius) / outer_width)
+                )
+                * (
+                    1.0
+                    - np.exp(
+                        -((distances[other] / exclusion_radii[other]) ** 4)
+                    )
+                ),
+                rtol=0,
+                atol=1e-15,
+            )
+
     def test_errors(self):
         with self.assertRaisesRegex(ValueError, "without a mesh"):
             self.binary.variables(self.x_t, ["ConformalRicciScalar"])
@@ -246,6 +351,8 @@ class TestBinary(unittest.TestCase):
             )
         with self.assertRaisesRegex(ValueError, "ascending"):
             Binary(**dict(PARAMS, xcoords=[1.0, -1.0]))
+        with self.assertRaisesRegex(ValueError, "only one of"):
+            Binary(**PARAMS, tanh_step_weights=([3.0, 4.0], [0.6, 0.9]))
 
 
 if __name__ == "__main__":

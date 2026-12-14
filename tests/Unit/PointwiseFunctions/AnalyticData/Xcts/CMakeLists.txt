@@ -5,6 +5,7 @@ set(LIBRARY "Test_XctsAnalyticData")
 
 set(LIBRARY_SOURCES
   Test_Binary.cpp
+  Test_BinaryWeights.cpp
   Test_KerrSchildTeukolsky.cpp
   Test_MonopoleGuess.cpp
   )

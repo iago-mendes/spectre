@@ -906,6 +906,7 @@ def _convergence_test(
     elliptic_max_iterations: Optional[int] = None,
     isolated_horizon_lapse: bool = False,
     monopole_guess: bool = False,
+    background_weights: Optional[str] = None,
     reuse_solves: bool = False,
     dry_run: bool = False,
     excision_spins: Optional[Dict] = None,
@@ -1078,6 +1079,7 @@ def _convergence_test(
                     elliptic_max_iterations=elliptic_max_iterations,
                     isolated_horizon_lapse=isolated_horizon_lapse,
                     monopole_guess=monopole_guess,
+                    background_weights=background_weights,
                     initial_guess_file_glob=initial_guess_file_glob,
                     redirect_output=True,
                     **(excision_spins or {}),
@@ -1480,6 +1482,7 @@ def _restart_control_options(
         "elliptic_max_iterations": "elliptic_max_iterations",
         "isolated_horizon_lapse": "isolated_horizon_lapse",
         "monopole_guess": "monopole_guess",
+        "background_weights": "background_weights",
         "numeric_initial_guess_max_excision_move": (
             "numeric_initial_guess_max_excision_move"
         ),
@@ -1979,6 +1982,7 @@ def control_id(
     elliptic_max_iterations: Optional[int] = None,
     isolated_horizon_lapse: bool = False,
     monopole_guess: bool = False,
+    background_weights: Optional[str] = None,
     numeric_initial_guess_max_excision_move: Optional[float] = None,
     numeric_initial_guess_fallback: bool = False,
     numeric_initial_guess_max_control_residual: Optional[float] = None,
@@ -2273,6 +2277,13 @@ def control_id(
         each hole's isolated Kerr lapse instead of the superposed background
         lapse, in every solve of the control loop and the convergence tests.
         (Default: False, the superposed lapse)
+      background_weights: Weights of the two holes in the superposed
+        background, in every solve (see 'background_weights_parameters').
+        "gaussian": the Gaussians. "tanh:width=<w>" or
+        "tanh:width_base=<s>,width_power=<k>" (optionally ",center=<f>"): a
+        tanh step. "two-scale" (optionally ":radius=<R/D>,width=<fraction of
+        the radius>,exclusion=<multiple of the excision radius>"). (default:
+        None, the Gaussians)
       monopole_guess: Start every solve that does not start from a
         previous solution from the superposed background plus the
         monopoles M / 2r of the target masses that its windows remove
@@ -2793,6 +2804,7 @@ def control_id(
                         elliptic_max_iterations=elliptic_max_iterations,
                         isolated_horizon_lapse=isolated_horizon_lapse,
                         monopole_guess=monopole_guess,
+                        background_weights=background_weights,
                         numeric_initial_guess_max_control_residual=(
                             numeric_initial_guess_max_control_residual
                         ),
@@ -2967,6 +2979,7 @@ def control_id(
             elliptic_max_iterations=elliptic_max_iterations,
             isolated_horizon_lapse=isolated_horizon_lapse,
             monopole_guess=monopole_guess,
+            background_weights=background_weights,
             # A restart of a loop that died in this test (before any control
             # run) reuses the solves that finished, and a dry run stops at the
             # first solve that it would run
@@ -3544,6 +3557,7 @@ def control_id(
             elliptic_max_iterations=elliptic_max_iterations,
             isolated_horizon_lapse=isolated_horizon_lapse,
             monopole_guess=monopole_guess,
+            background_weights=background_weights,
             reuse_solves=restart_from is not None,
             excision_spins=excision_spins,
         )

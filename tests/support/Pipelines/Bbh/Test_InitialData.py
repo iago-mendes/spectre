@@ -14,9 +14,12 @@ from click.testing import CliRunner
 from spectre.Informer import unit_test_build_path
 from spectre.Pipelines.Bbh.InitialData import (
     MIN_SHELL_THICKNESS,
+    L1_distance,
+    background_weights_parameters,
     generate_id,
     generate_id_command,
     id_parameters,
+    newtonian_L1_distance,
 )
 from spectre.support.Logging import configure_logging
 
@@ -633,6 +636,211 @@ class TestInitialData(unittest.TestCase):
         self.assertEqual(
             read_lapse(self.test_dir / "Isolated"),
             (True, ["Lapse: *kerr_right", "Lapse: *kerr_left"]),
+        )
+
+    def test_newtonian_L1_distance(self):
+        # Equal masses: halfway
+        self.assertAlmostEqual(newtonian_L1_distance(0.5, 0.5, 10.0), 5.0)
+        # The distances from the two masses add up to the separation
+        self.assertAlmostEqual(
+            newtonian_L1_distance(0.9, 0.1, 8.0)
+            + newtonian_L1_distance(0.1, 0.9, 8.0),
+            8.0,
+        )
+        # A small mass: its Hill radius D (m / 3 M)^(1/3), to leading order
+        small_mass = 1.0e-9
+        self.assertAlmostEqual(
+            newtonian_L1_distance(small_mass, 1.0, 1.0)
+            / (small_mass / 3.0) ** (1.0 / 3.0),
+            1.0,
+            places=3,
+        )
+        # The force balance holds at the root
+        m1, m2, separation = 100.0 / 101.0, 1.0 / 101.0, 6.0
+        d = newtonian_L1_distance(m1, m2, separation)
+        self.assertAlmostEqual(
+            m1 / d**2 - m2 / (separation - d) ** 2,
+            (m1 + m2) * (d - separation * m2 / (m1 + m2)) / separation**3,
+        )
+        # The fit 'L1_distance' is close to it up to mass ratios of about 10
+        for mass_ratio in [1.0, 2.0, 5.0, 10.0]:
+            m1, m2 = mass_ratio / (1.0 + mass_ratio), 1.0 / (1.0 + mass_ratio)
+            self.assertLess(
+                abs(
+                    L1_distance(m1, m2, 10.0)
+                    / newtonian_L1_distance(m1, m2, 10.0)
+                    - 1.0
+                ),
+                0.04,
+            )
+
+    def test_background_weights_parameters(self):
+        geometry = dict(
+            mass_a=0.75,
+            mass_b=0.25,
+            separation=8.0,
+            excision_radius_a=1.4,
+            excision_radius_b=0.45,
+        )
+        # The Gaussians set no parameters here
+        for background_weights in [None, "gaussian"]:
+            self.assertEqual(
+                background_weights_parameters(background_weights, **geometry),
+                {"BackgroundWeights": "gaussian"},
+            )
+        # Tanh steps: centers at a fraction of the Newtonian L1 distances
+        # (default 0.6), widths a fraction of the centers or s D (M / D)^k
+        params = background_weights_parameters("tanh:width=0.25", **geometry)
+        self.assertAlmostEqual(
+            params["TanhStepWidthRight"], 0.25 * params["TanhStepCenterRight"]
+        )
+        self.assertAlmostEqual(
+            params["TanhStepWidthLeft"], 0.25 * params["TanhStepCenterLeft"]
+        )
+        L1_dist_A = newtonian_L1_distance(0.75, 0.25, 8.0)
+        params = background_weights_parameters(
+            "tanh:width_base=0.05,width_power=0", **geometry
+        )
+        self.assertEqual(params["BackgroundWeights"], "tanh")
+        self.assertAlmostEqual(params["TanhStepCenterRight"], 0.6 * L1_dist_A)
+        self.assertAlmostEqual(
+            params["TanhStepCenterLeft"], 0.6 * (8.0 - L1_dist_A)
+        )
+        self.assertAlmostEqual(params["TanhStepWidthRight"], 0.05 * 8.0)
+        self.assertAlmostEqual(params["TanhStepWidthLeft"], 0.05 * 8.0)
+        params = background_weights_parameters(
+            "tanh:center=0.8,width_base=0.5,width_power=1", **geometry
+        )
+        self.assertAlmostEqual(params["TanhStepCenterRight"], 0.8 * L1_dist_A)
+        self.assertAlmostEqual(params["TanhStepWidthRight"], 0.5 * 0.75)
+        self.assertAlmostEqual(params["TanhStepWidthLeft"], 0.5 * 0.25)
+        # Two scales: defaults and options
+        self.assertEqual(
+            background_weights_parameters("two-scale", **geometry),
+            {
+                "BackgroundWeights": "two-scale",
+                "TwoScaleOuterRadius": 80.0,
+                "TwoScaleOuterWidth": 20.0,
+                "TwoScaleExclusionRadiusRight": 4.0 * 1.4,
+                "TwoScaleExclusionRadiusLeft": 4.0 * 0.45,
+            },
+        )
+        self.assertEqual(
+            background_weights_parameters(
+                "two-scale:radius=5,width=0.5,exclusion=2", **geometry
+            ),
+            {
+                "BackgroundWeights": "two-scale",
+                "TwoScaleOuterRadius": 40.0,
+                "TwoScaleOuterWidth": 20.0,
+                "TwoScaleExclusionRadiusRight": 2.0 * 1.4,
+                "TwoScaleExclusionRadiusLeft": 2.0 * 0.45,
+            },
+        )
+        # Errors
+        with self.assertRaisesRegex(ValueError, "Unknown background weights"):
+            background_weights_parameters("flat", **geometry)
+        with self.assertRaisesRegex(ValueError, "Unknown options"):
+            background_weights_parameters("tanh:radius=1", **geometry)
+        for incomplete_widths in [
+            "tanh",
+            "tanh:width_base=0.1",
+            "tanh:width=0.25,width_base=0.1,width_power=0",
+        ]:
+            with self.assertRaisesRegex(ValueError, "need either"):
+                background_weights_parameters(incomplete_widths, **geometry)
+        with self.assertRaisesRegex(ValueError, "inside its excision"):
+            background_weights_parameters(
+                "tanh:center=0.1,width_base=0.1,width_power=0", **geometry
+            )
+
+    def test_background_weights(self):
+        target_params = {
+            "MassA": 0.6,
+            "MassB": 0.4,
+            "DimensionlessSpinA": [0.0, 0.0, 0.0],
+            "DimensionlessSpinB": [0.0, 0.0, 0.0],
+        }
+        common_kwargs = dict(
+            separation=20.0,
+            orbital_angular_velocity=0.01,
+            radial_expansion_velocity=-1.0e-5,
+            polynomial_order=5,
+            control=True,
+            executable=str(self.bin_dir / "SolveXcts"),
+            scheduler=None,
+            submit=False,
+        )
+
+        def read_weights(run_dir):
+            input_file_path = run_dir / "0000_InitialData/InitialData.yaml"
+            with open(input_file_path, "r") as open_input_file:
+                metadata, input_file = yaml.safe_load_all(open_input_file)
+            binary = input_file["Background"]["Binary"]
+            return (
+                metadata["Next"]["With"].get("background_weights"),
+                {
+                    option: binary[option]
+                    for option in [
+                        "FalloffWidths",
+                        "TanhStepWeights",
+                        "TwoScaleWeights",
+                    ]
+                    if option in binary
+                },
+            )
+
+        # By default the Gaussians, not passed on
+        generate_id(
+            target_params, run_dir=self.test_dir / "Default", **common_kwargs
+        )
+        passed_on, weights = read_weights(self.test_dir / "Default")
+        self.assertIsNone(passed_on)
+        self.assertEqual(list(weights), ["FalloffWidths"])
+        # The option replaces the Gaussians (left: B, right: A) and passes
+        # itself on to the control loop
+        L1_dist_A = newtonian_L1_distance(0.6, 0.4, 20.0)
+        generate_id(
+            target_params,
+            run_dir=self.test_dir / "Tanh",
+            background_weights="tanh:width_base=0.05,width_power=0",
+            **common_kwargs,
+        )
+        passed_on, weights = read_weights(self.test_dir / "Tanh")
+        self.assertEqual(passed_on, "tanh:width_base=0.05,width_power=0")
+        self.assertEqual(list(weights), ["TanhStepWeights"])
+        npt.assert_allclose(
+            weights["TanhStepWeights"]["Centers"],
+            [0.6 * (20.0 - L1_dist_A), 0.6 * L1_dist_A],
+        )
+        npt.assert_allclose(weights["TanhStepWeights"]["Widths"], [1.0, 1.0])
+        generate_id(
+            target_params,
+            run_dir=self.test_dir / "TwoScale",
+            background_weights="two-scale",
+            **common_kwargs,
+        )
+        passed_on, weights = read_weights(self.test_dir / "TwoScale")
+        self.assertEqual(passed_on, "two-scale")
+        self.assertEqual(list(weights), ["TwoScaleWeights"])
+        self.assertEqual(weights["TwoScaleWeights"]["OuterRadius"], 200.0)
+        self.assertEqual(weights["TwoScaleWeights"]["OuterWidth"], 50.0)
+        # With the monopole guess the superposition has the same weights
+        generate_id(
+            target_params,
+            run_dir=self.test_dir / "TanhMonopole",
+            background_weights="tanh:width_base=0.05,width_power=0",
+            monopole_guess=True,
+            **common_kwargs,
+        )
+        with open(
+            self.test_dir / "TanhMonopole/0000_InitialData/InitialData.yaml",
+            "r",
+        ) as open_input_file:
+            _, input_file = yaml.safe_load_all(open_input_file)
+        self.assertEqual(
+            input_file["InitialGuess"]["MonopoleGuess"]["Superposition"],
+            input_file["Background"],
         )
 
     def test_monopole_guess(self):

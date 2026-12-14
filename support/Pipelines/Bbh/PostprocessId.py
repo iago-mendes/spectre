@@ -88,6 +88,7 @@ def postprocess_id(
     elliptic_max_iterations: Optional[int] = None,
     isolated_horizon_lapse: bool = False,
     monopole_guess: bool = False,
+    background_weights: Optional[str] = None,
     numeric_initial_guess_max_excision_move: Optional[float] = None,
     numeric_initial_guess_fallback: bool = False,
     numeric_initial_guess_max_control_residual: Optional[float] = None,
@@ -211,6 +212,13 @@ def postprocess_id(
         each hole's isolated Kerr lapse instead of the superposed background
         lapse, in every solve of the control loop and the convergence tests.
         (Default: False)
+      background_weights: Weights of the two holes in the superposed
+        background, in every solve (see 'background_weights_parameters').
+        "gaussian": the Gaussians. "tanh:width=<w>" or
+        "tanh:width_base=<s>,width_power=<k>" (optionally ",center=<f>"): a
+        tanh step. "two-scale" (optionally ":radius=<R/D>,width=<fraction of
+        the radius>,exclusion=<multiple of the excision radius>"). (default:
+        None, the Gaussians)
       monopole_guess: Start every solve that does not start from a
         previous solution from the superposed background plus the
         monopoles M / 2r of the target masses that its windows remove
@@ -343,6 +351,7 @@ def postprocess_id(
             elliptic_max_iterations=elliptic_max_iterations,
             isolated_horizon_lapse=isolated_horizon_lapse,
             monopole_guess=monopole_guess,
+            background_weights=background_weights,
             numeric_initial_guess_max_excision_move=(
                 numeric_initial_guess_max_excision_move
             ),
@@ -475,6 +484,21 @@ def postprocess_id(
         "Set the excision lapse condition of both holes to each hole's"
         " isolated Kerr lapse instead of the superposed background lapse in"
         " every later solve."
+    ),
+)
+@click.option(
+    "--background-weights",
+    help=(
+        "Weights of the two holes in the superposed background, in every"
+        " solve. 'gaussian' (default): the Gaussians of width 0.6 times the"
+        " distance to the L1 point. 'tanh:width=<w>' or"
+        " 'tanh:width_base=<s>,width_power=<k>': steps 1/2 - 1/2 tanh((r - c)"
+        " / sigma) with c = 0.6 times the distance to the Newtonian L1 point"
+        " (another factor with ',center=<f>') and sigma = w * c or sigma = s"
+        " * D * (M / D)^k. 'two-scale': each"
+        " hole out to 10 D and removed within 4 excision radii of the other"
+        " (change with ':radius=<R/D>,width=<fraction of the"
+        " radius>,exclusion=<multiple of the excision radius>')."
     ),
 )
 @click.option(

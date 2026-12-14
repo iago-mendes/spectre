@@ -737,6 +737,25 @@ class TestControlId(unittest.TestCase):
                     call.kwargs["isolated_horizon_lapse"], expected
                 )
 
+    def test_background_weights(self):
+        # Every solve of the test gets the background's weights, the
+        # Gaussians by default
+        tanh = "tanh:width_base=0.05,width_power=0"
+        for kwargs, expected in (
+            ({}, None),
+            (dict(background_weights=tanh), tanh),
+        ):
+            _, _, generate_id = self.run_convergence_test(
+                polynomial_order=6,
+                mode="final",
+                control_params=["MassA"],
+                tolerance=1.0e-4,
+                **kwargs,
+            )
+            self.assertEqual(self.solved_orders(generate_id), [4, 5, 7, 8])
+            for call in generate_id.mock_calls:
+                self.assertEqual(call.kwargs["background_weights"], expected)
+
     def test_monopole_guess(self):
         # Every solve of the test gets the guess option, off by default
         for kwargs, expected in (

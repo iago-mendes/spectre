@@ -55,6 +55,9 @@ Next:
 {% if monopole_guess | default(False) %}
     monopole_guess: True
 {% endif %}
+{% if background_weights | default(None) %}
+    background_weights: "{{ background_weights }}"
+{% endif %}
 {% if numeric_initial_guess_max_control_residual | default(None) %}
     numeric_initial_guess_max_control_residual: {{
       "%e" | format(numeric_initial_guess_max_control_residual) }}
@@ -140,9 +143,26 @@ Background: &background
       - {{ LinearVelocity_x }}
       - {{ LinearVelocity_y }}
       - {{ LinearVelocity_z }}
+{% if BackgroundWeights | default("gaussian") == "tanh" %}
+    TanhStepWeights:
+      Centers:
+        - {{ TanhStepCenterLeft }}
+        - {{ TanhStepCenterRight }}
+      Widths:
+        - {{ TanhStepWidthLeft }}
+        - {{ TanhStepWidthRight }}
+{% elif BackgroundWeights | default("gaussian") == "two-scale" %}
+    TwoScaleWeights:
+      OuterRadius: {{ TwoScaleOuterRadius }}
+      OuterWidth: {{ TwoScaleOuterWidth }}
+      ExclusionRadii:
+        - {{ TwoScaleExclusionRadiusLeft }}
+        - {{ TwoScaleExclusionRadiusRight }}
+{% else %}
     FalloffWidths:
       - {{ FalloffWidthLeft }}
       - {{ FalloffWidthRight }}
+{% endif %}
 
 {% if initial_guess_file_glob | default(None) %}
 InitialGuess:

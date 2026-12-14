@@ -9,6 +9,8 @@
 #include <pybind11/stl.h>
 #include <stdexcept>
 #include <string>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 #include "DataStructures/DataBox/Prefixes.hpp"
@@ -19,6 +21,7 @@
 #include "Elliptic/Systems/Xcts/Tags.hpp"
 #include "NumericalAlgorithms/Spectral/Mesh.hpp"
 #include "PointwiseFunctions/AnalyticData/Xcts/Binary.hpp"
+#include "PointwiseFunctions/AnalyticData/Xcts/BinaryWeights.hpp"
 #include "PointwiseFunctions/AnalyticSolutions/GeneralRelativity/KerrSchild.hpp"
 #include "PointwiseFunctions/AnalyticSolutions/Xcts/WrappedGr.hpp"
 #include "PointwiseFunctions/InitialDataUtilities/AnalyticSolution.hpp"
@@ -102,7 +105,12 @@ PYBIND11_MODULE(_Pybindings, m) {  // NOLINT
       "the input-file options: 'XCoords', 'CenterOfMassOffset', the "
       "'ObjectLeft'/'ObjectRight' KerrSchild 'Mass', 'Spin', 'Center' and "
       "'Velocity', 'AngularVelocity', 'Expansion', 'LinearVelocity' and "
-      "'FalloffWidths' (None disables the Gaussian falloff).")
+      "'FalloffWidths' (None disables the Gaussian falloff). Other weights "
+      "replace the Gaussians if 'falloff_widths' is None and one of these is "
+      "given: 'tanh_step_weights', the pair ('Centers', 'Widths') of the "
+      "'TanhStepWeights' option, or 'two_scale_weights', the tuple "
+      "('OuterRadius', 'OuterWidth', 'ExclusionRadii') of the "
+      "'TwoScaleWeights' option.")
       .def(py::init(
                [](const std::array<double, 2>& xcoords,
                   const std::array<double, 2>& center_of_mass_offset,
@@ -116,10 +124,52 @@ PYBIND11_MODULE(_Pybindings, m) {  // NOLINT
                   const std::array<double, 3>& center_left,
                   const std::array<double, 3>& velocity_left,
                   const std::array<double, 3>& center_right,
-                  const std::array<double, 3>& velocity_right) {
+                  const std::array<double, 3>& velocity_right,
+                  const std::optional<
+                      std::pair<std::array<double, 2>, std::array<double, 2>>>&
+                      tanh_step_weights,
+                  const std::optional<
+                      std::tuple<double, double, std::array<double, 2>>>&
+                      two_scale_weights) {
                  if (xcoords[0] >= xcoords[1]) {
                    throw std::invalid_argument(
                        "Specify 'xcoords' ascending from left to right.");
+                 }
+                 if (static_cast<int>(falloff_widths.has_value()) +
+                         static_cast<int>(tanh_step_weights.has_value()) +
+                         static_cast<int>(two_scale_weights.has_value()) >
+                     1) {
+                   throw std::invalid_argument(
+                       "Specify only one of 'falloff_widths', "
+                       "'tanh_step_weights' and 'two_scale_weights'.");
+                 }
+                 if (tanh_step_weights.has_value()) {
+                   return std::make_unique<KerrSchildBinary>(
+                       xcoords, center_of_mass_offset,
+                       std::make_unique<IsolatedObject>(
+                           mass_left, dimensionless_spin_left, center_left,
+                           velocity_left),
+                       std::make_unique<IsolatedObject>(
+                           mass_right, dimensionless_spin_right, center_right,
+                           velocity_right),
+                       angular_velocity, expansion, linear_velocity,
+                       BinaryWeights::TanhStep{tanh_step_weights->first,
+                                               tanh_step_weights->second});
+                 }
+                 if (two_scale_weights.has_value()) {
+                   return std::make_unique<KerrSchildBinary>(
+                       xcoords, center_of_mass_offset,
+                       std::make_unique<IsolatedObject>(
+                           mass_left, dimensionless_spin_left, center_left,
+                           velocity_left),
+                       std::make_unique<IsolatedObject>(
+                           mass_right, dimensionless_spin_right, center_right,
+                           velocity_right),
+                       angular_velocity, expansion, linear_velocity,
+                       BinaryWeights::TwoScale{
+                           std::get<0>(*two_scale_weights),
+                           std::get<1>(*two_scale_weights),
+                           std::get<2>(*two_scale_weights)});
                  }
                  return std::make_unique<KerrSchildBinary>(
                      xcoords, center_of_mass_offset,
@@ -140,7 +190,9 @@ PYBIND11_MODULE(_Pybindings, m) {  // NOLINT
            py::arg("center_left") = std::array<double, 3>{{0., 0., 0.}},
            py::arg("velocity_left") = std::array<double, 3>{{0., 0., 0.}},
            py::arg("center_right") = std::array<double, 3>{{0., 0., 0.}},
-           py::arg("velocity_right") = std::array<double, 3>{{0., 0., 0.}})
+           py::arg("velocity_right") = std::array<double, 3>{{0., 0., 0.}},
+           py::arg("tanh_step_weights") = std::nullopt,
+           py::arg("two_scale_weights") = std::nullopt)
       .def_property_readonly("x_coords", &KerrSchildBinary::x_coords)
       .def_property_readonly("y_offset", &KerrSchildBinary::y_offset)
       .def_property_readonly("z_offset", &KerrSchildBinary::z_offset)
@@ -151,6 +203,16 @@ PYBIND11_MODULE(_Pybindings, m) {  // NOLINT
                              &KerrSchildBinary::linear_velocity)
       .def_property_readonly("falloff_widths",
                              &KerrSchildBinary::falloff_widths)
+      .def(
+          "weights",
+          [](const KerrSchildBinary& binary, const tnsr::I<DataVector, 3>& x,
+             const double length_scale) {
+            return binary.weights(x, length_scale);
+          },
+          py::arg("x"), py::arg("length_scale") = 1.,
+          "Weights of the left and the right object in the superposition at "
+          "the points 'x', evaluated at the distances from the objects "
+          "divided by 'length_scale'.")
       .def(
           "variables",
           [](const KerrSchildBinary& binary, const tnsr::I<DataVector, 3>& x,

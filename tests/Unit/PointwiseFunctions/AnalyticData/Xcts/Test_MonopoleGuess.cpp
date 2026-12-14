@@ -68,6 +68,26 @@ std::string binary_options(const std::string& falloff_widths) {
          falloff_widths + "\n";
 }
 
+std::string binary_options_with_tanh_step() {
+  return "    Binary:\n"
+         "      XCoords: [-5., 6.]\n"
+         "      CenterOfMassOffset: [0.1, 0.2]\n"
+         "      ObjectLeft:\n"
+         "        Schwarzschild:\n"
+         "          Mass: 1.1\n"
+         "          Coordinates: Isotropic\n"
+         "      ObjectRight:\n"
+         "        Schwarzschild:\n"
+         "          Mass: 0.43\n"
+         "          Coordinates: Isotropic\n"
+         "      AngularVelocity: 0.02\n"
+         "      Expansion: 0.01\n"
+         "      LinearVelocity: [0.1, 0.2, 0.3]\n"
+         "      TanhStepWeights:\n"
+         "        Centers: [4., 3.]\n"
+         "        Widths: [1., 0.7]\n";
+}
+
 std::unique_ptr<elliptic::analytic_data::InitialGuess> create(
     const std::string& superposition) {
   return TestHelpers::test_creation<
@@ -150,6 +170,59 @@ void test_guess() {
   }
 }
 
+// The guess with weights that are not Gaussians: the weights of the 'Binary'
+// data, and the same weights at half the distances for the lapse
+void test_guess_with_tanh_step() {
+  const auto created = create(binary_options_with_tanh_step());
+  REQUIRE(dynamic_cast<const Guess*>(created.get()) != nullptr);
+  const auto guess =
+      serialize_and_deserialize(dynamic_cast<const Guess&>(*created));
+  const auto& binary = guess.superposition();
+  REQUIRE(binary.tanh_step_weights().has_value());
+  const std::array<double, 2> masses{{1.2, 0.4}};
+  const std::array<double, 2> conformal_masses{{1.1, 0.43}};
+  const std::array<double, 2> step_centers{{4., 3.}};
+  const std::array<double, 2> step_widths{{1., 0.7}};
+
+  // Build the guess at random points
+  MAKE_GENERATOR(generator);
+  std::uniform_real_distribution<> dist(-10., 10.);
+  const auto x = make_with_random_values<tnsr::I<DataVector, 3>>(
+      make_not_null(&generator), make_not_null(&dist), DataVector(20));
+  const auto vars = guess.variables(x, primal_tags{});
+
+  // Build the expected guess from the superposed data and the tanh steps
+  const auto binary_vars = binary.variables(x, primal_tags{});
+  DataVector expected_psi =
+      get(get<Tags::ConformalFactorMinusOne<DataVector>>(binary_vars));
+  DataVector expected_lapse_psi = get(
+      get<Tags::LapseTimesConformalFactorMinusOne<DataVector>>(binary_vars));
+  for (size_t i = 0; i < 2; ++i) {
+    const DataVector r =
+        sqrt(square(get<0>(x) - gsl::at(binary.x_coords(), i)) +
+             square(get<1>(x) - 0.1) + square(get<2>(x) - 0.2));
+    const DataVector weight = 0.5 - 0.5 * tanh((r - gsl::at(step_centers, i)) /
+                                               gsl::at(step_widths, i));
+    const DataVector wide_weight =
+        0.5 - 0.5 * tanh((0.5 * r - gsl::at(step_centers, i)) /
+                         gsl::at(step_widths, i));
+    expected_psi +=
+        (gsl::at(masses, i) - weight * gsl::at(conformal_masses, i)) / (2. * r);
+    expected_lapse_psi -= (1. - wide_weight) * gsl::at(masses, i) / (2. * r);
+  }
+
+  // Check that the guess is the expected one, and its shift the superposed
+  // data's
+  CHECK_ITERABLE_APPROX(
+      get(get<Tags::ConformalFactorMinusOne<DataVector>>(vars)), expected_psi);
+  CHECK_ITERABLE_APPROX(
+      get(get<Tags::LapseTimesConformalFactorMinusOne<DataVector>>(vars)),
+      expected_lapse_psi);
+  CHECK_ITERABLE_APPROX(
+      (get<Tags::ShiftExcess<DataVector, 3, Frame::Inertial>>(vars)),
+      (get<Tags::ShiftExcess<DataVector, 3, Frame::Inertial>>(binary_vars)));
+}
+
 void test_errors() {
   CHECK_THROWS_WITH(create("    Schwarzschild:\n"
                            "      Mass: 1.\n"
@@ -166,6 +239,7 @@ void test_errors() {
 SPECTRE_TEST_CASE("Unit.PointwiseFunctions.AnalyticData.Xcts.MonopoleGuess",
                   "[PointwiseFunctions][Unit]") {
   test_guess();
+  test_guess_with_tanh_step();
   test_errors();
 }
 

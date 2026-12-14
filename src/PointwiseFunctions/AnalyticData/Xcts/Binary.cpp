@@ -24,11 +24,28 @@ template <typename DataType>
 void BinaryVariables<DataType>::add_deriv_of_window_function(
     const gsl::not_null<tnsr::ijj<DataType, Dim>*> deriv_conformal_metric)
     const {
+  const auto& flat_metric =
+      get<Tags::ConformalMetric<DataType, 3, Frame::Inertial>>(flat_vars);
+  if (deriv_windows.has_value()) {
+    for (size_t i = 0; i < 3; ++i) {
+      for (size_t j = 0; j < 3; ++j) {
+        for (size_t k = 0; k <= j; ++k) {
+          for (size_t object_index = 0; object_index < 2; ++object_index) {
+            deriv_conformal_metric->get(i, j, k) +=
+                gsl::at(*deriv_windows, object_index).get(i) *
+                (get<Tags::ConformalMetric<DataType, 3, Frame::Inertial>>(
+                     gsl::at(isolated_vars, object_index))
+                     .get(j, k) -
+                 flat_metric.get(j, k));
+          }
+        }
+      }
+    }
+    return;
+  }
   if (not falloff_widths.has_value()) {
     return;
   }
-  const auto& flat_metric =
-      get<Tags::ConformalMetric<DataType, 3, Frame::Inertial>>(flat_vars);
   for (size_t i = 0; i < 3; ++i) {
     for (size_t j = 0; j < 3; ++j) {
       for (size_t k = 0; k <= j; ++k) {

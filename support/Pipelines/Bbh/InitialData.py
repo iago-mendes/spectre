@@ -57,6 +57,147 @@ def L1_distance(m1, m2, separation):
     return separation * (0.5 - 0.227 * np.log10(m2 / m1))
 
 
+def newtonian_L1_distance(m1, m2, separation):
+    """Distance of the L1 Lagrangian point from m1, in Newtonian gravity
+
+    Solves the balance of the two attractions and the centrifugal force on the
+    line between the masses, for a circular orbit,
+
+        m1 / d^2 - m2 / (D - d)^2 = (m1 + m2) (d - D m2 / (m1 + m2)) / D^3,
+
+    by bisection. 'L1_distance' is a fit to it that holds for mass ratios up
+    to about 10.
+    """
+    total_mass = m1 + m2
+
+    def net_force(d):
+        return (
+            m1 / d**2
+            - m2 / (separation - d) ** 2
+            - total_mass * (d - separation * m2 / total_mass) / separation**3
+        )
+
+    # The net force decreases monotonically from +inf at m1 to -inf at m2
+    lower, upper = 0.0, separation
+    for _ in range(200):
+        middle = 0.5 * (lower + upper)
+        if middle == lower or middle == upper:
+            break
+        if net_force(middle) > 0.0:
+            lower = middle
+        else:
+            upper = middle
+    return 0.5 * (lower + upper)
+
+
+def background_weights_parameters(
+    background_weights: Optional[str],
+    mass_a: float,
+    mass_b: float,
+    separation: float,
+    excision_radius_a: float,
+    excision_radius_b: float,
+) -> dict:
+    """Parameters of the weights of the superposed background.
+
+    These parameters fill the 'ID_INPUT_FILE_TEMPLATE'. The Gaussians' widths
+    are not set here (see 'id_parameters').
+
+    Arguments:
+      background_weights: One of
+        - None or "gaussian": The Gaussians exp(-r^2 / w^2).
+        - "tanh:width=<w>[,center=<f>]" or
+          "tanh:width_base=<s>,width_power=<k>[,center=<f>]": The steps
+          1/2 - 1/2 tanh((r - c) / sigma). Their centers are c = f d_L1 with
+          d_L1 the distance of each hole to the Newtonian L1 point and f = 0.6
+          by default, which is where the Gaussians' widths are set. Their
+          widths are either the fraction w of their centers, sigma = w c, or
+          sigma = s D (M / D)^k with D the separation: the same fraction s of
+          the separation for both holes with k = 0, and the multiple s of
+          each hole's mass M with k = 1. The widths have no default.
+        - "two-scale[:radius=<R/D>,width=<fraction>,exclusion=<multiple>]":
+          Each hole extends to the radius R = 10 D by default, where it steps
+          to zero over the width R / 4 by default (the fraction of R), and
+          is removed within the distance of 4 excision radii of the other
+          hole by default (the multiple).
+      mass_a: Target mass of the larger black hole.
+      mass_b: Target mass of the smaller black hole.
+      separation: Coordinate separation D of the black holes.
+      excision_radius_a: Excision radius of the larger black hole.
+      excision_radius_b: Excision radius of the smaller black hole.
+    """
+    shape, _, options_string = (background_weights or "gaussian").partition(":")
+    options = {}
+    for option in filter(None, options_string.split(",")):
+        name, _, value = option.partition("=")
+        options[name.strip()] = float(value)
+    allowed_options = {
+        "gaussian": [],
+        "tanh": ["center", "width", "width_base", "width_power"],
+        "two-scale": ["radius", "width", "exclusion"],
+    }
+    if shape not in allowed_options:
+        raise ValueError(
+            f"Unknown background weights '{shape}'. Choose one of"
+            f" {list(allowed_options)}."
+        )
+    unknown_options = set(options) - set(allowed_options[shape])
+    if unknown_options:
+        raise ValueError(
+            f"Unknown options {sorted(unknown_options)} for the '{shape}'"
+            f" background weights. Available: {allowed_options[shape]}."
+        )
+    params = {"BackgroundWeights": shape}
+    if shape == "tanh":
+        if ("width" in options) == (
+            "width_base" in options or "width_power" in options
+        ) or ("width_base" in options) != ("width_power" in options):
+            raise ValueError(
+                "The 'tanh' background weights need either 'width' or both"
+                " 'width_base' and 'width_power', e.g. 'tanh:width=0.25' or"
+                " 'tanh:width_base=0.1,width_power=0'."
+            )
+        center_factor = options.get("center", 0.6)
+        L1_dist_A = newtonian_L1_distance(mass_a, mass_b, separation)
+        for label, mass, L1_dist, excision_radius in [
+            ("Right", mass_a, L1_dist_A, excision_radius_a),
+            ("Left", mass_b, separation - L1_dist_A, excision_radius_b),
+        ]:
+            center = center_factor * L1_dist
+            width = (
+                options["width"] * center
+                if "width" in options
+                else options["width_base"]
+                * separation
+                * (mass / separation) ** options["width_power"]
+            )
+            if center <= excision_radius:
+                raise ValueError(
+                    f"The tanh step of the {label.lower()} hole is at"
+                    f" {center:g}, inside its excision radius"
+                    f" {excision_radius:g}."
+                )
+            # What the hole loses at its own excision
+            weight_deficit = 0.5 + 0.5 * np.tanh(
+                (excision_radius - center) / width
+            )
+            logger.info(
+                f"Tanh weight of the {label.lower()} hole: center {center:g},"
+                f" width {width:g}, 1 - W at its excision radius"
+                f" {excision_radius:g}: {weight_deficit:.1e}"
+            )
+            params[f"TanhStepCenter{label}"] = center
+            params[f"TanhStepWidth{label}"] = width
+    elif shape == "two-scale":
+        outer_radius = options.get("radius", 10.0) * separation
+        params["TwoScaleOuterRadius"] = outer_radius
+        params["TwoScaleOuterWidth"] = options.get("width", 0.25) * outer_radius
+        exclusion = options.get("exclusion", 4.0)
+        params["TwoScaleExclusionRadiusRight"] = exclusion * excision_radius_a
+        params["TwoScaleExclusionRadiusLeft"] = exclusion * excision_radius_b
+    return params
+
+
 def id_parameters(
     conformal_mass_a: float,
     conformal_mass_b: float,
@@ -75,6 +216,7 @@ def id_parameters(
     conformal_spin_b: Optional[Sequence[float]] = None,
     excision_spin_a: Optional[Sequence[float]] = None,
     excision_spin_b: Optional[Sequence[float]] = None,
+    background_weights: Optional[str] = None,
 ):
     """Determine initial data parameters from options.
 
@@ -103,6 +245,9 @@ def id_parameters(
         background. Defaults to the background spin. For testing whether the
         background spin or the excision radius it implies matters.
       excision_spin_b: Same for the smaller black hole.
+      background_weights: Weights of the two holes in the superposed
+        background (see 'background_weights_parameters'). Defaults to the
+        Gaussians.
     """
     for required_target in [
         "MassA",
@@ -179,6 +324,15 @@ def id_parameters(
     L1_dist_B = separation - L1_dist_A
     falloff_width_A = 3.0 / 5.0 * L1_dist_A
     falloff_width_B = 3.0 / 5.0 * L1_dist_B
+    # Other weights than the Gaussians
+    background_weights_params = background_weights_parameters(
+        background_weights,
+        mass_a=target_params["MassA"],
+        mass_b=target_params["MassB"],
+        separation=separation,
+        excision_radius_a=excision_radius_a,
+        excision_radius_b=excision_radius_b,
+    )
     # Extra radial refinement and object B's cube log map strength scale
     # logarithmically with mass ratio to resolve the small black hole.
     q = target_params["MassA"] / target_params["MassB"]
@@ -275,6 +429,7 @@ def id_parameters(
         "HorizonRotationLeft_z": Omega_B[2],
         "FalloffWidthRight": falloff_width_A,
         "FalloffWidthLeft": falloff_width_B,
+        **background_weights_params,
         "EnvelopeRadius": 4.0 * separation,
         # Resolution
         "L": refinement_level,
@@ -318,6 +473,7 @@ def generate_id(
     elliptic_max_iterations: Optional[int] = None,
     isolated_horizon_lapse: bool = False,
     monopole_guess: bool = False,
+    background_weights: Optional[str] = None,
     numeric_initial_guess_max_control_residual: Optional[float] = None,
     numeric_initial_guess_max_excision_move: Optional[float] = None,
     numeric_initial_guess_fallback: bool = False,
@@ -411,6 +567,13 @@ def generate_id(
         each hole's isolated Kerr lapse instead of the superposed background
         lapse, in every solve of the control loop and the convergence tests.
         (default: False, the superposed lapse)
+      background_weights: Weights of the two holes in the superposed
+        background, in every solve (see 'background_weights_parameters').
+        "gaussian": the Gaussians. "tanh:width=<w>" or
+        "tanh:width_base=<s>,width_power=<k>" (optionally ",center=<f>"): a
+        tanh step. "two-scale" (optionally ":radius=<R/D>,width=<fraction of
+        the radius>,exclusion=<multiple of the excision radius>"). (default:
+        None, the Gaussians)
       monopole_guess: Start every solve that does not start from a
         previous solution from the superposed background plus the
         monopoles M / 2r of the target masses that its windows remove
@@ -628,6 +791,7 @@ def generate_id(
         conformal_spin_b=conformal_spin_b,
         excision_spin_a=excision_spin_a,
         excision_spin_b=excision_spin_b,
+        background_weights=background_weights,
     )
     logger.debug(f"Initial data parameters: {pretty_repr(id_params)}")
 
@@ -652,6 +816,7 @@ def generate_id(
         elliptic_max_iterations=elliptic_max_iterations,
         isolated_horizon_lapse=isolated_horizon_lapse,
         monopole_guess=monopole_guess,
+        background_weights=background_weights,
         # Masses of the monopole guess: the target masses, left (B) and
         # right (A)
         MonopoleMassLeft=target_params["MassB"],
@@ -892,6 +1057,21 @@ def generate_id(
         "Set the excision lapse condition of both holes to each hole's"
         " isolated Kerr lapse instead of the superposed background lapse,"
         " in every solve of the control loop and the convergence tests."
+    ),
+)
+@click.option(
+    "--background-weights",
+    help=(
+        "Weights of the two holes in the superposed background, in every"
+        " solve. 'gaussian' (default): the Gaussians of width 0.6 times the"
+        " distance to the L1 point. 'tanh:width=<w>' or"
+        " 'tanh:width_base=<s>,width_power=<k>': steps 1/2 - 1/2 tanh((r - c)"
+        " / sigma) with c = 0.6 times the distance to the Newtonian L1 point"
+        " (another factor with ',center=<f>') and sigma = w * c or sigma = s"
+        " * D * (M / D)^k. 'two-scale': each"
+        " hole out to 10 D and removed within 4 excision radii of the other"
+        " (change with ':radius=<R/D>,width=<fraction of the"
+        " radius>,exclusion=<multiple of the excision radius>')."
     ),
 )
 @click.option(

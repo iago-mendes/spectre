@@ -9,6 +9,7 @@ spectre_target_sources(
   ${LIBRARY}
   PRIVATE
   Binary.cpp
+  BinaryWeights.cpp
   KerrSchildTeukolsky.cpp
   )
 
@@ -18,6 +19,7 @@ spectre_target_headers(
   HEADERS
   AnalyticData.hpp
   Binary.hpp
+  BinaryWeights.hpp
   CommonVariables.hpp
   CommonVariables.tpp
   KerrSchildTeukolsky.hpp

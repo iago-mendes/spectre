@@ -56,7 +56,11 @@ namespace Xcts::AnalyticData {
  * objects), \f$M^c_\alpha\f$ are the masses of the superposed isolated
  * solutions, \f$r_\alpha\f$ is the Euclidean coordinate distance from each
  * object, and \f$W^{(2)}_\alpha = e^{-r_\alpha^2 / (2 w_\alpha)^2}\f$ is a
- * window twice as wide. Near each object (\f$W_\alpha \approx 1\f$) the
+ * window twice as wide. If the `Binary` data has other weights than Gaussians
+ * (see `Xcts::AnalyticData::BinaryWeights`), \f$W_\alpha\f$ are these
+ * weights and \f$W^{(2)}_\alpha\f$ are these weights evaluated at half the
+ * distances from the objects, so they are twice as wide as well. Near each
+ * object (\f$W_\alpha \approx 1\f$) the
  * conformal factor gains \f$(M_\alpha - M^c_\alpha) / 2r_\alpha\f$, the
  * difference between the object's mass and that of its superposed solution,
  * and the lapse keeps the isolated solution's. Far from the objects
@@ -108,7 +112,7 @@ class MonopoleGuess : public elliptic::analytic_data::InitialGuess {
     if (binary == nullptr) {
       PARSE_ERROR(context, "'Superposition' must be 'Binary' data.");
     }
-    if (not binary->falloff_widths().has_value()) {
+    if (not binary->has_weights()) {
       PARSE_ERROR(context,
                   "The 'Binary' data must have 'FalloffWidths', not 'None'.");
     }
@@ -151,6 +155,32 @@ class MonopoleGuess : public elliptic::analytic_data::InitialGuess {
       tmpl::list<RequestedTags...> /*meta*/) const {
     const auto& binary = superposition();
     auto vars = binary.variables(x, tmpl::list<RequestedTags...>{});
+    if (not binary.falloff_widths().has_value()) {
+      // Weights that are not Gaussians
+      const auto weights = binary.weights(x);
+      const auto wide_weights = binary.weights(x, 2.);
+      for (size_t i = 0; i < 2; ++i) {
+        const DataType r =
+            sqrt(square(get<0>(x) - gsl::at(binary.x_coords(), i)) +
+                 square(get<1>(x) - binary.y_offset()) +
+                 square(get<2>(x) - binary.z_offset()));
+        const double mass = gsl::at(masses_, i);
+        if constexpr (tmpl::list_contains_v<
+                          tmpl::list<RequestedTags...>,
+                          Tags::ConformalFactorMinusOne<DataType>>) {
+          get(get<Tags::ConformalFactorMinusOne<DataType>>(vars)) +=
+              (mass - gsl::at(weights, i) * gsl::at(conformal_masses_, i)) /
+              (2. * r);
+        }
+        if constexpr (tmpl::list_contains_v<
+                          tmpl::list<RequestedTags...>,
+                          Tags::LapseTimesConformalFactorMinusOne<DataType>>) {
+          get(get<Tags::LapseTimesConformalFactorMinusOne<DataType>>(vars)) -=
+              (1. - gsl::at(wide_weights, i)) * mass / (2. * r);
+        }
+      }
+      return vars;
+    }
     for (size_t i = 0; i < 2; ++i) {
       const DataType r =
           sqrt(square(get<0>(x) - gsl::at(binary.x_coords(), i)) +

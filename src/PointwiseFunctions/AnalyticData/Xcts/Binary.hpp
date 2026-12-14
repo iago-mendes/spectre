@@ -17,8 +17,10 @@
 #include "NumericalAlgorithms/LinearOperators/PartialDerivatives.hpp"
 #include "Options/Auto.hpp"
 #include "Options/Context.hpp"
+#include "Options/Options.hpp"
 #include "Options/ParseError.hpp"
 #include "Options/String.hpp"
+#include "PointwiseFunctions/AnalyticData/Xcts/BinaryWeights.hpp"
 #include "PointwiseFunctions/AnalyticData/Xcts/CommonVariables.hpp"
 #include "PointwiseFunctions/AnalyticSolutions/Xcts/Flatness.hpp"
 #include "PointwiseFunctions/GeneralRelativity/Tags.hpp"
@@ -26,6 +28,9 @@
 #include "PointwiseFunctions/InitialDataUtilities/Background.hpp"
 #include "PointwiseFunctions/InitialDataUtilities/InitialGuess.hpp"
 #include "Utilities/CallWithDynamicType.hpp"
+#include "Utilities/ConstantExpressions.hpp"
+#include "Utilities/Gsl.hpp"
+#include "Utilities/MakeWithValue.hpp"
 #include "Utilities/Requires.hpp"
 #include "Utilities/Serialization/CharmPupable.hpp"
 #include "Utilities/Serialization/PupStlCpp17.hpp"
@@ -87,6 +92,8 @@ struct BinaryVariables
       std::optional<std::array<double, 2>> local_falloff_widths,
       std::array<tnsr::I<DataVector, Dim>, 2> local_x_isolated,
       std::array<DataVector, 2> local_windows,
+      std::optional<std::array<tnsr::i<DataVector, Dim>, 2>>
+          local_deriv_windows,
       tuples::tagged_tuple_from_typelist<superposed_tags> local_flat_vars,
       std::array<tuples::tagged_tuple_from_typelist<superposed_tags>, 2>
           local_isolated_vars)
@@ -98,6 +105,7 @@ struct BinaryVariables
         falloff_widths(std::move(local_falloff_widths)),
         x_isolated(std::move(local_x_isolated)),
         windows(std::move(local_windows)),
+        deriv_windows(std::move(local_deriv_windows)),
         flat_vars(std::move(local_flat_vars)),
         isolated_vars(std::move(local_isolated_vars)) {}
 
@@ -108,6 +116,9 @@ struct BinaryVariables
   const std::optional<std::array<double, 2>> falloff_widths;
   const std::array<tnsr::I<DataVector, Dim>, 2> x_isolated;
   const std::array<DataVector, 2> windows;
+  // Gradients of the window functions that are not Gaussians. The gradients
+  // of the Gaussians are computed from the `falloff_widths`.
+  const std::optional<std::array<tnsr::i<DataVector, Dim>, 2>> deriv_windows;
   const tuples::tagged_tuple_from_typelist<superposed_tags> flat_vars;
   const std::array<tuples::tagged_tuple_from_typelist<superposed_tags>, 2>
       isolated_vars;
@@ -280,6 +291,16 @@ struct BinaryVariables
  * The falloff can be disabled by passing `std::nullopt` to the constructor, or
  * `None` in the input file.
  *
+ * \par Other window functions
+ * The Gaussians \f$e^{-r_\alpha^2 / w_\alpha^2}\f$ can be replaced by other
+ * weights \f$W_\alpha\f$ in the superpositions above: specify
+ * `TanhStepWeights` (see `Xcts::AnalyticData::BinaryWeights::TanhStep`) or
+ * `TwoScaleWeights` (see `Xcts::AnalyticData::BinaryWeights::TwoScale`) in
+ * place of `FalloffWidths`. A Gaussian decreases as
+ * \f$1 - r_\alpha^2 / w_\alpha^2\f$ from the center of its object, so when
+ * the objects are only a few of their radii apart no width keeps it close to
+ * one across the object and small at the other object.
+ *
  * \par Matter sources
  * Matter sources are superposed without the window functions. The analytic
  * matter sources are of
@@ -357,9 +378,24 @@ class Binary : public elliptic::analytic_data::Background,
         "to disable the Gaussian falloff.";
     using type = Options::Auto<std::array<double, 2>, Options::AutoLabel::None>;
   };
+  struct TanhStepWeights {
+    static constexpr Options::String help =
+        "Window functions that step from one to zero at a distance from each "
+        "object, instead of the Gaussian falloff.";
+    using type = BinaryWeights::TanhStep;
+  };
+  struct TwoScaleWeights {
+    static constexpr Options::String help =
+        "Window functions that extend to a large radius and remove each "
+        "object only close to the other, instead of the Gaussian falloff.";
+    using type = BinaryWeights::TwoScale;
+  };
   using options =
       tmpl::list<XCoords, CenterOfMassOffset, ObjectLeft, ObjectRight,
-                 AngularVelocity, Expansion, LinearVelocity, FalloffWidths>;
+                 AngularVelocity, Expansion, LinearVelocity,
+                 Options::Alternatives<tmpl::list<FalloffWidths>,
+                                       tmpl::list<TanhStepWeights>,
+                                       tmpl::list<TwoScaleWeights>>>;
   static constexpr Options::String help =
       "Binary compact-object data in general relativity, constructed from "
       "superpositions of two isolated objects.";
@@ -390,6 +426,34 @@ class Binary : public elliptic::analytic_data::Background,
     if (xcoords_[0] >= xcoords_[1]) {
       PARSE_ERROR(context, "Specify 'XCoords' ascending from left to right.");
     }
+  }
+
+  Binary(const std::array<double, 2> xcoords,
+         const std::array<double, 2> center_of_mass_offset,
+         std::unique_ptr<IsolatedObjectBase> object_left,
+         std::unique_ptr<IsolatedObjectBase> object_right,
+         const double angular_velocity, const double expansion,
+         const std::array<double, 3> linear_velocity,
+         BinaryWeights::TanhStep tanh_step_weights,
+         const Options::Context& context = {})
+      : Binary(xcoords, center_of_mass_offset, std::move(object_left),
+               std::move(object_right), angular_velocity, expansion,
+               linear_velocity, std::nullopt, context) {
+    tanh_step_weights_ = std::move(tanh_step_weights);
+  }
+
+  Binary(const std::array<double, 2> xcoords,
+         const std::array<double, 2> center_of_mass_offset,
+         std::unique_ptr<IsolatedObjectBase> object_left,
+         std::unique_ptr<IsolatedObjectBase> object_right,
+         const double angular_velocity, const double expansion,
+         const std::array<double, 3> linear_velocity,
+         BinaryWeights::TwoScale two_scale_weights,
+         const Options::Context& context = {})
+      : Binary(xcoords, center_of_mass_offset, std::move(object_left),
+               std::move(object_right), angular_velocity, expansion,
+               linear_velocity, std::nullopt, context) {
+    two_scale_weights_ = std::move(two_scale_weights);
   }
 
   explicit Binary(CkMigrateMessage* m)
@@ -431,6 +495,8 @@ class Binary : public elliptic::analytic_data::Background,
     p | expansion_;
     p | linear_velocity_;
     p | falloff_widths_;
+    p | tanh_step_weights_;
+    p | two_scale_weights_;
   }
 
   /// Coordinates of the objects, ascending left to right
@@ -449,8 +515,53 @@ class Binary : public elliptic::analytic_data::Background,
   const std::array<double, 3>& linear_velocity() const {
     return linear_velocity_;
   }
+  /// Widths of the Gaussian window functions, if these are used
   const std::optional<std::array<double, 2>>& falloff_widths() const {
     return falloff_widths_;
+  }
+  const std::optional<BinaryWeights::TanhStep>& tanh_step_weights() const {
+    return tanh_step_weights_;
+  }
+  const std::optional<BinaryWeights::TwoScale>& two_scale_weights() const {
+    return two_scale_weights_;
+  }
+  /// Whether the superposition has window functions of any shape
+  bool has_weights() const {
+    return falloff_widths_.has_value() or tanh_step_weights_.has_value() or
+           two_scale_weights_.has_value();
+  }
+  /*!
+   * \brief The window functions \f$W_\alpha\f$ of the left and the right
+   * object at the coordinates `x`.
+   *
+   * With a `length_scale` \f$\lambda\f$ they are evaluated at the distances
+   * \f$r_\alpha / \lambda\f$ from the objects, so they are \f$\lambda\f$
+   * times wider. They are one if the falloff is disabled.
+   */
+  std::array<DataVector, 2> weights(const tnsr::I<DataVector, 3>& x,
+                                    const double length_scale = 1.) const {
+    std::array<DataVector, 2> distances{};
+    for (size_t i = 0; i < 2; ++i) {
+      gsl::at(distances, i) =
+          sqrt(square(get<0>(x) - gsl::at(xcoords_, i)) +
+               square(get<1>(x) - y_offset_) + square(get<2>(x) - z_offset_));
+    }
+    if (tanh_step_weights_.has_value()) {
+      return tanh_step_weights_->weights(distances, length_scale);
+    } else if (two_scale_weights_.has_value()) {
+      return two_scale_weights_->weights(distances, length_scale);
+    }
+    std::array<DataVector, 2> result{};
+    for (size_t i = 0; i < 2; ++i) {
+      if (falloff_widths_.has_value()) {
+        gsl::at(result, i) =
+            exp(-square(gsl::at(distances, i)) /
+                square(length_scale * gsl::at(*falloff_widths_, i)));
+      } else {
+        gsl::at(result, i) = make_with_value<DataVector>(x, 1.);
+      }
+    }
+    return result;
   }
 
  private:
@@ -463,6 +574,8 @@ class Binary : public elliptic::analytic_data::Background,
   double expansion_ = std::numeric_limits<double>::signaling_NaN();
   std::array<double, 3> linear_velocity_{};
   std::optional<std::array<double, 2>> falloff_widths_{};
+  std::optional<BinaryWeights::TanhStep> tanh_step_weights_{};
+  std::optional<BinaryWeights::TwoScale> two_scale_weights_{};
 
   template <typename DataType, typename... RequestedTags,
             Requires<tmpl2::flat_all_v<tmpl::list_contains_v<
@@ -501,6 +614,16 @@ class Binary : public elliptic::analytic_data::Background,
       gsl::at(isolated_vars, i) = get_isolated_vars<requested_superposed_tags>(
           *gsl::at(superposed_objects_, i), gsl::at(x_isolated, i));
     }
+    std::optional<std::array<tnsr::i<DataVector, 3>, 2>> deriv_windows{};
+    if (tanh_step_weights_.has_value()) {
+      windows = tanh_step_weights_->weights(euclidean_distance);
+      deriv_windows =
+          tanh_step_weights_->deriv_weights(x_isolated, euclidean_distance);
+    } else if (two_scale_weights_.has_value()) {
+      windows = two_scale_weights_->weights(euclidean_distance);
+      deriv_windows =
+          two_scale_weights_->deriv_weights(x_isolated, euclidean_distance);
+    }
     auto flat_vars = flatness_.variables(x, requested_superposed_tags{});
     typename VarsComputer::Cache cache{get_size(*x.begin())};
     const VarsComputer computer{std::move(mesh),
@@ -512,6 +635,7 @@ class Binary : public elliptic::analytic_data::Background,
                                 falloff_widths_,
                                 std::move(x_isolated),
                                 std::move(windows),
+                                std::move(deriv_windows),
                                 std::move(flat_vars),
                                 std::move(isolated_vars)};
     return {cache.get_var(computer, RequestedTags{})...};
