@@ -3,7 +3,7 @@
 
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/BoundaryCorrections/Hll.hpp"
 
-#include <array>
+#include <algorithm>
 #include <cmath>
 #include <pup.h>
 
@@ -220,7 +220,8 @@ double Hll::dg_package_data(
     Variables<tmpl::list<::Tags::TempScalar<0>, ::Tags::TempScalar<1>,
                          ::Tags::TempScalar<2>, ::Tags::TempScalar<3>,
                          ::Tags::TempScalar<4>, ::Tags::TempScalar<5>,
-                         ::Tags::TempScalar<6>, ::Tags::TempScalar<7>>>
+                         ::Tags::TempScalar<6>, ::Tags::TempScalar<7>,
+                         ::Tags::TempScalar<8>, ::Tags::TempScalar<9>>>
         temp_buffer{num_points};
     auto& v_dot_normal = get<::Tags::TempScalar<0>>(temp_buffer);
     auto& v_squared = get<::Tags::TempScalar<1>>(temp_buffer);
@@ -231,6 +232,8 @@ double Hll::dg_package_data(
     auto& one_minus_v2_a2 = get(get<::Tags::TempScalar<6>>(temp_buffer));
     auto& lapse_over_one_minus_v2_a2 =
         get(get<::Tags::TempScalar<7>>(temp_buffer));
+    auto& det_times_rho_h = get(get<::Tags::TempScalar<8>>(temp_buffer));
+    auto& one_minus_a_squared = get(get<::Tags::TempScalar<9>>(temp_buffer));
 
     // The inputs are clamped as in the hydro branch above, so unphysical face
     // states cannot trap.
@@ -255,31 +258,43 @@ double Hll::dg_package_data(
     const Scalar<DataVector> pressure =
         equation_of_state.pressure_from_density_and_temperature(
             rest_mass_density, temperature, electron_fraction);
+    det_times_rho_h =
+        (get(rest_mass_density) * (1.0 + get(specific_internal_energy)) +
+         get(pressure)) *
+        get(det_spatial_metric);
     a_squared =
-        get(det_times_b_squared) /
-        (get(det_times_b_squared) +
-         (get(rest_mass_density) * (1.0 + get(specific_internal_energy)) +
-          get(pressure)) *
-             get(det_spatial_metric));
+        get(det_times_b_squared) / (get(det_times_b_squared) + det_times_rho_h);
     a_squared = clamp(a_squared, 0.0, 1.0);
+    // Where the field dominates, v_A^2 and a^2 are close to one, and 1 - a^2,
+    // 1 - v^2 a^2 and the bracket of the discriminant would lose digits if
+    // taken by subtraction. So they are built from
+    // 1 - v_A^2 = rho h / (b^2 + rho h), clamped as v_A^2 is.
+    one_minus_a_squared =
+        det_times_rho_h / (get(det_times_b_squared) + det_times_rho_h);
+    one_minus_a_squared = clamp(one_minus_a_squared, 0.0, 1.0);
     const Scalar<DataVector> sound_speed_squared{clamp(
         get(equation_of_state.sound_speed_squared_from_density_and_temperature(
             rest_mass_density, temperature, electron_fraction)),
         0.0, 1.0)};
     a_squared =
         get(sound_speed_squared) + a_squared * (1.0 - get(sound_speed_squared));
+    one_minus_a_squared *= 1.0 - get(sound_speed_squared);
 
-    // The dispersion relation of the hydro branch with a^2 for c_s^2
-    one_minus_v2_a2 = 1.0 - get(v_squared) * a_squared;
+    // The dispersion relation of the hydro branch with a^2 for c_s^2, with
+    // 1 - v^2 a^2 = (1 - v^2) + v^2 (1 - a^2) and the bracket
+    // 1 - v^2 a^2 - v_n^2 (1 - a^2) = (1 - v^2) + (v^2 - v_n^2) (1 - a^2)
+    one_minus_v2_a2 =
+        (1.0 - get(v_squared)) + get(v_squared) * one_minus_a_squared;
     auto& discriminant = get(b_dot_v);
     discriminant =
         a_squared * (1.0 - get(v_squared)) *
-        (one_minus_v2_a2 - square(get(v_dot_normal)) * (1.0 - a_squared));
+        ((1.0 - get(v_squared)) +
+         (get(v_squared) - square(get(v_dot_normal))) * one_minus_a_squared);
     discriminant = max(discriminant, 0.0);
     discriminant = sqrt(discriminant);
     dot_product(make_not_null(&shift_dot_normal), shift, normal_covector);
     lapse_over_one_minus_v2_a2 = get(lapse) / one_minus_v2_a2;
-    get(v_dot_normal) *= 1.0 - a_squared;
+    get(v_dot_normal) *= one_minus_a_squared;
     get(*packaged_fast_outgoing_char_speed) =
         lapse_over_one_minus_v2_a2 * (get(v_dot_normal) + discriminant) -
         get(shift_dot_normal);
@@ -386,10 +401,10 @@ void Hll::dg_boundary_terms(
       ::Tags::Tempi<0, 3, Frame::Inertial>,
       ::Tags::TempI<0, 3, Frame::Inertial>>>
       temp_buffer{num_points};
-  auto& lambda_max = get(get<::Tags::TempScalar<0>>(temp_buffer));
-  auto& lambda_min = get(get<::Tags::TempScalar<1>>(temp_buffer));
-  auto& lambda_lprod = get(get<::Tags::TempScalar<2>>(temp_buffer));
-  auto& one_over_lambda_dl = get(get<::Tags::TempScalar<3>>(temp_buffer));
+  auto& largest_max = get(get<::Tags::TempScalar<0>>(temp_buffer));
+  auto& largest_min = get(get<::Tags::TempScalar<1>>(temp_buffer));
+  auto& largest_lprod = get(get<::Tags::TempScalar<2>>(temp_buffer));
+  auto& one_over_largest_dl = get(get<::Tags::TempScalar<3>>(temp_buffer));
   auto& fast_max = get(get<::Tags::TempScalar<4>>(temp_buffer));
   auto& fast_min = get(get<::Tags::TempScalar<5>>(temp_buffer));
   auto& fast_lprod = get(get<::Tags::TempScalar<6>>(temp_buffer));
@@ -397,10 +412,10 @@ void Hll::dg_boundary_terms(
 
   // Light-speed bounds for the divergence cleaning pair (Phi and the normal
   // magnetic field).
-  lambda_max = max(0., get(largest_outgoing_char_speed_int),
-                   -get(largest_ingoing_char_speed_ext));
-  lambda_min = min(0., get(largest_ingoing_char_speed_int),
-                   -get(largest_outgoing_char_speed_ext));
+  largest_max = max(0., get(largest_outgoing_char_speed_int),
+                    -get(largest_ingoing_char_speed_ext));
+  largest_min = min(0., get(largest_ingoing_char_speed_int),
+                    -get(largest_outgoing_char_speed_ext));
   // Fast-magnetosonic bounds for the other variables, from the two sides' own
   // speeds. The exterior packaged its speeds against its own outward normal,
   // hence the signs. In the atmosphere these are the light speeds.
@@ -408,8 +423,8 @@ void Hll::dg_boundary_terms(
                  -get(fast_ingoing_char_speed_ext));
   fast_min = min(0., get(fast_ingoing_char_speed_int),
                  -get(fast_outgoing_char_speed_ext));
-  lambda_lprod = lambda_max * lambda_min;
-  one_over_lambda_dl = 1.0 / max(lambda_max - lambda_min, 1.0e-30);
+  largest_lprod = largest_max * largest_min;
+  one_over_largest_dl = 1.0 / max(largest_max - largest_min, 1.0e-30);
   fast_lprod = fast_max * fast_min;
   one_over_fast_dl = 1.0 / max(fast_max - fast_min, 1.0e-30);
 
@@ -442,8 +457,8 @@ void Hll::dg_boundary_terms(
       fast_lprod, one_over_fast_dl, get(tilde_tau_int),
       get(normal_dot_flux_tilde_tau_int), get(tilde_tau_ext),
       get(normal_dot_flux_tilde_tau_ext));
-  hll(make_not_null(&get(*boundary_correction_tilde_phi)), lambda_max,
-      lambda_min, lambda_lprod, one_over_lambda_dl, get(tilde_phi_int),
+  hll(make_not_null(&get(*boundary_correction_tilde_phi)), largest_max,
+      largest_min, largest_lprod, one_over_largest_dl, get(tilde_phi_int),
       get(normal_dot_flux_tilde_phi_int), get(tilde_phi_ext),
       get(normal_dot_flux_tilde_phi_ext));
   for (size_t i = 0; i < 3; ++i) {
@@ -451,6 +466,19 @@ void Hll::dg_boundary_terms(
         fast_lprod, one_over_fast_dl, tilde_s_int.get(i),
         normal_dot_flux_tilde_s_int.get(i), tilde_s_ext.get(i),
         normal_dot_flux_tilde_s_ext.get(i));
+  }
+  // Without a magnetic field on either side, or in the atmosphere, the two
+  // pairs of bounds are equal and the split below would recombine into the
+  // plain HLL flux of the other variables.
+  if (std::equal(fast_max.begin(), fast_max.end(), largest_max.begin()) and
+      std::equal(fast_min.begin(), fast_min.end(), largest_min.begin())) {
+    for (size_t i = 0; i < 3; ++i) {
+      hll(make_not_null(&boundary_correction_tilde_b->get(i)), fast_max,
+          fast_min, fast_lprod, one_over_fast_dl, tilde_b_int.get(i),
+          normal_dot_flux_tilde_b_int.get(i), tilde_b_ext.get(i),
+          normal_dot_flux_tilde_b_ext.get(i));
+    }
+    return;
   }
   // The normal part of the magnetic field uses the light-speed bounds, the
   // tangential part the fast bounds: G(B^i) = G(B_n) n^i + G(B_t^i). The two
@@ -490,8 +518,8 @@ void Hll::dg_boundary_terms(
   nfbn_ext = get<0>(normal_dot_flux_tilde_b_ext) * get<0>(n_lower) +
              get<1>(normal_dot_flux_tilde_b_ext) * get<1>(n_lower) +
              get<2>(normal_dot_flux_tilde_b_ext) * get<2>(n_lower);
-  hll(make_not_null(&g_bn), lambda_max, lambda_min, lambda_lprod,
-      one_over_lambda_dl, bn_int, nfbn_int, bn_ext, nfbn_ext);
+  hll(make_not_null(&g_bn), largest_max, largest_min, largest_lprod,
+      one_over_largest_dl, bn_int, nfbn_int, bn_ext, nfbn_ext);
   // The tangential part, B_t^i = B^i - B_n n^i on each side, in one
   // expression per component.
   for (size_t i = 0; i < 3; ++i) {

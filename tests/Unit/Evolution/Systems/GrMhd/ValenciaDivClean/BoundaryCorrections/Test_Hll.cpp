@@ -514,6 +514,61 @@ void test_int_ext_swap_symmetry() {
   check_antisymmetric(
       make_packet(bg_int.normal_covector, bg_int.normal_vector),
       make_packet(bg_ext.normal_covector, bg_ext.normal_vector));
+
+  // Without a magnetic field the fast speeds are the largest speeds on both
+  // sides. The flux is linear, so the split of the magnetic field recombines
+  // and every variable gets the plain HLL flux, whatever the two normals.
+  const auto check_plain_hll = [&boundary_terms, &speed](Packet in, Packet ex) {
+    in.largest_out = speed(1.0);
+    in.largest_in = speed(-1.0);
+    ex.largest_out = speed(1.0);
+    ex.largest_in = speed(-1.0);
+    in.fast_out = in.largest_out;
+    in.fast_in = in.largest_in;
+    ex.fast_out = ex.largest_out;
+    ex.fast_in = ex.largest_in;
+    const DataVector l_max = max(0.0, get(in.largest_out), -get(ex.largest_in));
+    const DataVector l_min = min(0.0, get(in.largest_in), -get(ex.largest_out));
+    const auto plain = [&l_max, &l_min](
+                           const DataVector& u_int, const DataVector& nf_int,
+                           const DataVector& u_ext, const DataVector& nf_ext) {
+      return DataVector{
+          (l_max * nf_int + l_min * nf_ext + l_max * l_min * (u_ext - u_int)) /
+          (l_max - l_min)};
+    };
+    const auto result = boundary_terms(in, ex);
+    const Approx plain_approx = Approx::custom().epsilon(1.0e-14).scale(1.0);
+    CHECK_ITERABLE_CUSTOM_APPROX(
+        get(gsl::at(std::get<0>(result), 0)),
+        plain(get(in.tilde_d), get(in.nf_d), get(ex.tilde_d), get(ex.nf_d)),
+        plain_approx);
+    CHECK_ITERABLE_CUSTOM_APPROX(
+        get(gsl::at(std::get<0>(result), 1)),
+        plain(get(in.tilde_ye), get(in.nf_ye), get(ex.tilde_ye), get(ex.nf_ye)),
+        plain_approx);
+    CHECK_ITERABLE_CUSTOM_APPROX(get(gsl::at(std::get<0>(result), 2)),
+                                 plain(get(in.tilde_tau), get(in.nf_tau),
+                                       get(ex.tilde_tau), get(ex.nf_tau)),
+                                 plain_approx);
+    CHECK_ITERABLE_CUSTOM_APPROX(get(gsl::at(std::get<0>(result), 3)),
+                                 plain(get(in.tilde_phi), get(in.nf_phi),
+                                       get(ex.tilde_phi), get(ex.nf_phi)),
+                                 plain_approx);
+    for (size_t i = 0; i < 3; ++i) {
+      CAPTURE(i);
+      CHECK_ITERABLE_CUSTOM_APPROX(std::get<1>(result).get(i),
+                                   plain(in.tilde_s.get(i), in.nf_s.get(i),
+                                         ex.tilde_s.get(i), ex.nf_s.get(i)),
+                                   plain_approx);
+      CHECK_ITERABLE_CUSTOM_APPROX(std::get<2>(result).get(i),
+                                   plain(in.tilde_b.get(i), in.nf_b.get(i),
+                                         ex.tilde_b.get(i), ex.nf_b.get(i)),
+                                   plain_approx);
+    }
+  };
+  check_plain_hll(interior, exterior_tilted);
+  check_plain_hll(make_packet(bg_int.normal_covector, bg_int.normal_vector),
+                  make_packet(bg_ext.normal_covector, bg_ext.normal_vector));
 }
 
 SPECTRE_TEST_CASE("Unit.GrMhd.ValenciaDivClean.BoundaryCorrections.Hll",

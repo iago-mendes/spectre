@@ -64,50 +64,27 @@ namespace grmhd::ValenciaDivClean::BoundaryCorrections {
  * positive sign because the outward directed normal of the neighboring element
  * has the opposite sign, i.e. \f$n_i^{\text{ext}}=-n_i^{\text{int}}\f$.
  *
- * The characteristic/signal speeds are given in the documentation for
- * `grmhd::ValenciaDivClean::characteristic_speeds()`. Since the fluid is
- * travelling slower than the speed of light, the speeds we are interested in
- * are
+ * The divergence cleaning field \f$\tilde{\Phi}\f$ and the normal part of the
+ * magnetic field, \f$n_i \tilde{B}^i\f$, form a separate pair. Their normal
+ * fluxes depend only on each other, and their waves travel at the divergence
+ * cleaning speed, which this system sets to the speed of light. The fastest
+ * waves of all other variables are the fast-magnetosonic waves. Their speed in
+ * the fluid frame is greatest for waves moving perpendicular to the magnetic
+ * field. For these variables we use this perpendicular speed for waves in
+ * every direction \cite Gammie2003, so the resulting speeds along the face
+ * normal bound the exact fast-magnetosonic speeds.
  *
- * \f{align*}{
- *   \lambda^{\pm}&=\pm\alpha-\beta^i n_i,
- * \f}
+ * These fast-magnetosonic speeds are not taken from
+ * `grmhd::ValenciaDivClean::characteristic_speeds_approximate_mhd()`, because
+ * that function takes the specific internal energy, while the data on the face
+ * has the temperature. With a tabulated equation of state, the function would
+ * have to find the temperature again from the energy with a root find at every
+ * point, which is expensive. So we compute them here from the temperature, in
+ * the same way as the hydro speeds, with the inputs clamped to physical ranges.
  *
- * which correspond to the divergence cleaning field.
- *
- * The divergence cleaning pair \f$(\tilde{\Phi}, n_i \tilde{B}^i)\f$
- * decouples from the rest of the system in the Riemann problem at a face, on
- * any background: projected on the unit normal its fluxes are
- * \f$\alpha \tilde{\Phi} - \beta^n n_i \tilde{B}^i\f$ and
- * \f$\alpha n_i \tilde{B}^i - \beta^n \tilde{\Phi}\f$, with
- * \f$\beta^n = \beta^i n_i\f$. It propagates at the speed of light, so only
- * it uses the light-speed bounds above. All other variables use the
- * fast-magnetosonic speeds of the two sides, combined by the same min/max.
- * Each side computes them with its own lapse, shift and spatial metric,
- *
- * \f{align*}{
- *   \lambda^{\pm}_\text{fast} = \frac{\alpha}{1 - v^2 a^2}\left[v_n (1 - a^2)
- *   \pm \sqrt{a^2 (1 - v^2) \left(1 - v^2 a^2 - v_n^2 (1 - a^2)\right)}
- *   \right] - \beta^n,
- * \f}
- *
- * with \f$v_n = v^i n_i\f$, \f$v^2 = v^i v_i\f$ and the estimate
- * \f$a^2 = c_s^2 + v_A^2 (1 - c_s^2)\f$, \f$v_A^2 = b^2 / (b^2 + \rho h)\f$,
- * \f$b^2 = B^2 (1 - v^2) + (B^i v_i)^2\f$ and
- * \f$B^i = \tilde{B}^i / \sqrt{\gamma}\f$. Dropping the dependence on the
- * direction of the field makes this an upper bound on the fast speed. The
- * specific internal energy and the pressure come from the equation of state.
- * Without a magnetic field the fast speeds are the hydro speeds. Each side
- * raises its unit normal with its own spatial metric. The magnetic field is
- * split along the average \f$m\f$ of the two sides' unit normals, with
- * \f$n_i n^j = m_i m^j / (m_k m^k)\f$, so that the correction stays
- * antisymmetric under the exchange of the two sides when their normals
- * differ. The MHD fluxes of the two sides are used as packaged, each with its
- * own
- * \f$n_i \tilde{B}^i\f$: a jump in the normal field is a stationary mode of
- * the MHD subsystem, and the bounds always include zero, so it lies inside the
- * fan. The face value of the divergence cleaning pair is therefore not
- * substituted into the fluxes as in \cite Dedner2002.
+ * The magnetic field is split into its normal and tangential parts along the
+ * average of the two sides' unit normals, which keeps the correction
+ * antisymmetric.
  *
  * \note
  * - In the strong form the `dg_boundary_terms` function returns
@@ -120,15 +97,26 @@ namespace grmhd::ValenciaDivClean::BoundaryCorrections {
  */
 class Hll final : public evolution::BoundaryCorrection {
  public:
+  /// @{
+  /// The estimated wave-speed bounds of this side, used by the HLL flux.
+  /// - `LargestOutgoingCharSpeed` and `LargestIngoingCharSpeed` are used for
+  ///   the divergence cleaning pair and are the light speeds
+  ///   \f$\pm\alpha - \beta^i n_i\f$.
+  /// - `FastOutgoingCharSpeed` and `FastIngoingCharSpeed` are used for all
+  ///   other variables and bound the fast-magnetosonic speeds.
+  ///
+  /// The two pairs are the same in two cases.
+  /// - Atmosphere: at points where the rest mass density is at most
+  ///   `LightSpeedDensityCutoff`, both are the light speeds.
+  /// - Hydro: on a face where the magnitude of \f$\tilde{B}^i\f$ never exceeds
+  ///   `MagneticFieldMagnitudeForHydro`, both are the hydro speeds at all
+  ///   points outside the atmosphere.
   struct LargestOutgoingCharSpeed : db::SimpleTag {
     using type = Scalar<DataVector>;
   };
   struct LargestIngoingCharSpeed : db::SimpleTag {
     using type = Scalar<DataVector>;
   };
-  /// @{
-  /// The fast-magnetosonic speeds of this side, used for all variables but
-  /// the divergence cleaning pair.
   struct FastOutgoingCharSpeed : db::SimpleTag {
     using type = Scalar<DataVector>;
   };

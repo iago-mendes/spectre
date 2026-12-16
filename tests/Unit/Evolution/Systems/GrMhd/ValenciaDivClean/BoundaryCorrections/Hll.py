@@ -158,14 +158,25 @@ def dg_package_data(
             * (1.0 - velocity_squared)
             + np.dot(tilde_b, spatial_velocity_one_form) ** 2
         ) / np.linalg.det(spatial_metric)
+        enthalpy_density = (
+            rest_mass_density * (1.0 + specific_internal_energy)
+            + polytropic_pressure
+        )
         alfven_speed_squared = min(
             max(
                 comoving_magnetic_field_squared
-                / (
-                    comoving_magnetic_field_squared
-                    + rest_mass_density * (1.0 + specific_internal_energy)
-                    + polytropic_pressure
-                ),
+                / (comoving_magnetic_field_squared + enthalpy_density),
+                0.0,
+            ),
+            1.0,
+        )
+        # As in the C++: 1 - a^2, 1 - v^2 a^2 and the bracket below are built
+        # from 1 - v_A^2, not taken by subtraction from a^2, which is close to
+        # one where the field dominates.
+        one_minus_alfven_speed_squared = min(
+            max(
+                enthalpy_density
+                / (comoving_magnetic_field_squared + enthalpy_density),
                 0.0,
             ),
             1.0,
@@ -173,19 +184,27 @@ def dg_package_data(
         a_squared = sound_speed_squared + alfven_speed_squared * (
             1.0 - sound_speed_squared
         )
-        one_minus_v2_a2 = 1.0 - velocity_squared * a_squared
+        one_minus_a_squared = (
+            1.0 - sound_speed_squared
+        ) * one_minus_alfven_speed_squared
+        one_minus_v2_a2 = (
+            1.0 - velocity_squared
+        ) + velocity_squared * one_minus_a_squared
         discriminant = np.sqrt(
             max(
                 a_squared
                 * (1.0 - velocity_squared)
                 * (
-                    one_minus_v2_a2 - velocity_dot_normal**2 * (1.0 - a_squared)
+                    (1.0 - velocity_squared)
+                    + (velocity_squared - velocity_dot_normal**2)
+                    * one_minus_a_squared
                 ),
                 0.0,
             )
         )
         Lambda = lapse * (
-            velocity_dot_normal * (1.0 - a_squared) + lapse_sign * discriminant
+            velocity_dot_normal * one_minus_a_squared
+            + lapse_sign * discriminant
         ) / one_minus_v2_a2 - np.dot(shift, normal_covector)
         if normal_dot_mesh_velocity is not None:
             Lambda = Lambda - normal_dot_mesh_velocity
